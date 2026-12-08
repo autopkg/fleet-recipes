@@ -200,10 +200,11 @@ FleetImporter supports two ways to authenticate against the GitOps repository fo
    - **Pull requests: Read and write**
    - **Metadata: Read** (auto-included)
 2. **Install the App** on the org or specifically on your GitOps repository.
-3. **Generate a private key** (PEM format) from the App's settings page and place it on the AutoPkg runner with restrictive permissions:
+3. **Generate a private key** (PEM format) from the App's settings page and place it on the AutoPkg runner, readable only by the user that runs AutoPkg. Run this as that user:
    ```bash
-   sudo install -m 600 -o root downloaded-key.pem /path/to/github-app-private-key.pem
+   install -m 600 downloaded-key.pem /path/to/github-app-private-key.pem
    ```
+   The key must be unencrypted. FleetImporter signs with `openssl` non-interactively, so it can't prompt for a passphrase. The key GitHub generates is unencrypted.
 4. **Record the App ID** (from the App's settings page) and the **Installation ID** (visible in the URL of the App's installation page, e.g., `.../installations/<installation-id>`).
 5. **Record the bot's slug and user ID.** The bot's login is `<app-slug>[bot]`. The slug is the App's URL-safe name (e.g. an App named "My Fleet App" is typically `my-fleet-app`). The bot's **user ID** is a separate numeric value from the App ID — look it up via:
    ```bash
@@ -214,6 +215,16 @@ FleetImporter supports two ways to authenticate against the GitOps repository fo
    ```
    Both are required so commits made by the App link back to the bot's profile in the GitHub UI (the noreply email format is `<user_id>+<login>@users.noreply.github.com`).
 6. **Configure AutoPkg** with the five values shown in Option A above.
+7. **Map the values in each recipe override.** The stock recipes pass only `github_token` to FleetImporter, so `defaults write` alone doesn't reach the processor. Add these keys to the `Input` of each override that should use App auth:
+   ```yaml
+   Input:
+     github_app_id: "%FLEET_GITOPS_GITHUB_APP_ID%"
+     github_app_installation_id: "%FLEET_GITOPS_GITHUB_APP_INSTALLATION_ID%"
+     github_app_private_key_path: "%FLEET_GITOPS_GITHUB_APP_PRIVATE_KEY_PATH%"
+     github_app_bot_slug: "%FLEET_GITOPS_GITHUB_APP_BOT_SLUG%"
+     github_app_bot_user_id: "%FLEET_GITOPS_GITHUB_APP_BOT_USER_ID%"
+   ```
+   If a preference isn't set, AutoPkg leaves the `%...%` placeholder as is, and FleetImporter treats it as unset. An override with these keys therefore still uses the PAT on a host that has no App preferences.
 
 Requirements: `openssl` must be on `PATH` (default on macOS) — FleetImporter shells out to it to sign the JWT used to mint installation tokens.
 
