@@ -188,6 +188,16 @@ class TestJWTAndInstallationToken(unittest.TestCase):
                 "https://api.github.com", "abc", "2002", str(self.key)
             )
 
+    def test_non_numeric_installation_id_is_rejected_before_any_request(self):
+        with mock.patch.object(FleetImporter.urllib.request, "urlopen") as urlopen:
+            with self.assertRaisesRegex(
+                FleetImporter.ProcessorError, "github_app_installation_id"
+            ):
+                self.fi._get_installation_token(
+                    "https://api.github.com", "1001", "2002/../x", str(self.key)
+                )
+        urlopen.assert_not_called()
+
 
 class TestGitAskpass(unittest.TestCase):
     def test_token_is_passed_via_env_not_written_to_disk(self):
@@ -356,7 +366,9 @@ class TestAuthSelection(unittest.TestCase):
         env = self.app_env()
         del env["github_app_bot_slug"]
         self.fi.env.update(env)
-        with mock.patch.object(self.fi, "_get_installation_token", return_value="t"):
+        with mock.patch.object(
+            self.fi, "_get_installation_token", return_value="t"
+        ) as mint:
             with self.assertRaisesRegex(
                 FleetImporter.ProcessorError, "github_app_bot_slug"
             ):
@@ -366,6 +378,23 @@ class TestAuthSelection(unittest.TestCase):
             )
             with self.assertRaisesRegex(FleetImporter.ProcessorError, "numeric"):
                 self.fi._run_gitops_workflow()
+        # Both checks run before a token is minted.
+        mint.assert_not_called()
+
+    def test_unsubstituted_app_placeholders_are_treated_as_unset(self):
+        # An override that maps github_app_* to %FLEET_GITOPS_GITHUB_APP_*%
+        # on a host without those preferences still uses the PAT, silently.
+        self.fi.env.update(
+            {key: f"%FLEET_GITOPS_{key.upper()}%" for key in self.app_env()},
+            github_token="ghp_example_pat",
+        )
+        with mock.patch.object(self.fi, "_get_installation_token") as mint:
+            self.run_until_clone()
+        mint.assert_not_called()
+        self.assertEqual(self.clone_tokens, ["ghp_example_pat"])
+        self.assertFalse(
+            any(m.startswith("WARNING") for m in self.messages), self.messages
+        )
 
 
 def _git(repo, *args):

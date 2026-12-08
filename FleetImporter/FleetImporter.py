@@ -1109,9 +1109,18 @@ class FleetImporter(Processor):
             "github_repo_base_branch", "main"
         )
         github_token = self.env.get("github_token")
-        github_app_id = self.env.get("github_app_id")
-        github_app_installation_id = self.env.get("github_app_installation_id")
-        github_app_private_key_path = self.env.get("github_app_private_key_path")
+
+        # Overrides opt in to App auth by mapping github_app_* to
+        # %FLEET_GITOPS_GITHUB_APP_*% in Input. When the preference isn't set,
+        # AutoPkg leaves the placeholder literal; treat that as unset so PAT
+        # users with the mapping in place aren't switched to App auth.
+        def _app_input(key):
+            value = self.env.get(key)
+            return None if _is_unresolved_autopkg_value(value) else value
+
+        github_app_id = _app_input("github_app_id")
+        github_app_installation_id = _app_input("github_app_installation_id")
+        github_app_private_key_path = _app_input("github_app_private_key_path")
         s3_retention_versions = int(self.env.get("s3_retention_versions", 0))
 
         have_app_creds = bool(
@@ -1162,18 +1171,10 @@ class FleetImporter(Processor):
         bot_slug = None
         bot_user_id = None
         if have_app_creds:
-            _, _, _, api_base = self._parse_github_repo_url(gitops_repo_url)
-            self.output("Minting GitHub App installation token...")
-            github_token = self._get_installation_token(
-                api_base,
-                github_app_id,
-                github_app_installation_id,
-                github_app_private_key_path,
-            )
-            using_github_app = True
-
-            bot_slug = self.env.get("github_app_bot_slug")
-            bot_user_id_env = self.env.get("github_app_bot_user_id")
+            # Validate the bot identity before minting so misconfiguration
+            # fails fast, without a network call or a wasted token.
+            bot_slug = _app_input("github_app_bot_slug")
+            bot_user_id_env = _app_input("github_app_bot_user_id")
             if not bot_slug or not bot_user_id_env:
                 raise ProcessorError(
                     "GitHub App authentication requires github_app_bot_slug "
@@ -1189,6 +1190,16 @@ class FleetImporter(Processor):
                     "github_app_bot_user_id must be numeric, got: "
                     f"{bot_user_id_env!r}"
                 )
+
+            _, _, _, api_base = self._parse_github_repo_url(gitops_repo_url)
+            self.output("Minting GitHub App installation token...")
+            github_token = self._get_installation_token(
+                api_base,
+                github_app_id,
+                github_app_installation_id,
+                github_app_private_key_path,
+            )
+            using_github_app = True
 
             self.output(
                 f"Using GitHub App authentication (App ID {github_app_id}, "
@@ -2925,7 +2936,8 @@ class FleetImporter(Processor):
         icon_path: str = None,
         policy_yaml_path: str = None,
         script_paths: list = None,
-        github_token: str = None,
+        *,
+        github_token: str,
         using_github_app: bool = False,
         bot_slug: str = None,
         bot_user_id: int = None,
@@ -2962,16 +2974,7 @@ class FleetImporter(Processor):
         """
         askpass_script = None
         try:
-            if github_token:
-                askpass_script, git_env = self._make_git_auth_env(github_token)
-            else:
-                # Fallback for callers that previously relied on a credential
-                # helper having cached creds during clone.
-                git_env = {
-                    "GIT_TERMINAL_PROMPT": "0",
-                    "PATH": os.environ.get("PATH", ""),
-                    "HOME": os.environ.get("HOME", ""),
-                }
+            askpass_script, git_env = self._make_git_auth_env(github_token)
 
             # Create and checkout new branch
             subprocess.run(
@@ -3165,13 +3168,19 @@ class FleetImporter(Processor):
             app_id_int = int(str(app_id).strip())
         except ValueError:
             raise ProcessorError(f"github_app_id must be numeric, got: {app_id!r}")
+        try:
+            installation_id_int = int(str(installation_id).strip())
+        except ValueError:
+            raise ProcessorError(
+                f"github_app_installation_id must be numeric, got: {installation_id!r}"
+            )
         now = int(time.time())
         # 60s clock-skew tolerance on iat; 9-minute lifetime (max is 10).
         jwt = self._sign_jwt_rs256(
             {"iat": now - 60, "exp": now + 540, "iss": app_id_int},
             private_key_path,
         )
-        url = f"{api_base}/app/installations/{installation_id}/access_tokens"
+        url = f"{api_base}/app/installations/{installation_id_int}/access_tokens"
         headers = {
             "Authorization": f"Bearer {jwt}",
             "Accept": "application/vnd.github+json",
