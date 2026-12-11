@@ -25,6 +25,7 @@ Mode is controlled by the `GITOPS_MODE` input variable (default: `false`). Users
 
 - **Python 3.9+**: Required by FleetImporter processor
 - **AutoPkg 2.3+**: Required for recipe execution
+- **Fleet 4.74.0+**: Required for direct mode. Fleet 5 is supported.
 - **boto3 1.18.0+**: Required for GitOps mode S3 operations (optional for direct mode)
   - Must be installed manually into AutoPkg's Python environment:
     ```bash
@@ -373,8 +374,8 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
-5. **Team vs global policies**:
-   - Direct mode: Creates team-specific policies when `FLEET_TEAM_ID` > 0, global policies when `FLEET_TEAM_ID` = 0
+5. **Policy scope**:
+   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again

@@ -420,6 +420,28 @@ jobs:
       run: |
         python tests/test_run_summary.py
 
+  validate-fleet5-compat:
+    name: Fleet 5 Compatibility Unit Test
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.13'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install PyYAML certifi requests
+
+    - name: Run unit tests
+      run: |
+        python tests/test_fleet5_compat.py
+
   validate-final:
     name: Final Validation Summary
     runs-on: ubuntu-latest
@@ -432,6 +454,7 @@ jobs:
       - validate-style-guide
       - validate-variable-insertion
       - validate-run-summary
+      - validate-fleet5-compat
 
     steps:
     - name: Summary
