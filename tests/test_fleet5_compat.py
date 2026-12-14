@@ -371,6 +371,17 @@ class TestFleetVersion(unittest.TestCase):
         self.assertEqual(version, FleetImporter.FLEET_SNAPSHOT_VERSION)
         self.assertEqual(FleetImporter.FleetImporter._parse_fleet_major(version), 5)
 
+    def test_snapshot_message_warns_about_old_snapshots(self):
+        fi = _importer()
+        messages = []
+        fi.output = messages.append
+        fake = _RecordingUrlopen({"version": "0.0.0-SNAPSHOT-abc123"})
+        with mock.patch.object(FleetImporter.urllib.request, "urlopen", fake):
+            fi._get_fleet_version(BASE, "tok")
+        self.assertEqual(len(messages), 1)
+        self.assertIn("0.0.0-SNAPSHOT-abc123", messages[0])
+        self.assertIn("before Fleet 5 aren't supported", messages[0])
+
     def test_release_versions_pass_through(self):
         self.assertEqual(self._version("4.95.0"), "4.95.0")
         self.assertEqual(self._version("5.0.0"), "5.0.0")
