@@ -379,6 +379,14 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
 
+### Replacing packages in direct mode
+
+When a recipe produces a new version, FleetImporter replaces the existing package instead of adding another one. Fleet 4.90 and later allow several packages per software title, so on those versions FleetImporter:
+
+- Replaces the package that has the same `labels_include_any` / `labels_exclude_any` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
+- Adds a separate package, with a warning, if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
+- Replaces the first-added package, with a warning listing the others, if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so you may see this once per title. Delete the listed packages in Fleet if you don't need them.
+
 ---
 
 ## Troubleshooting
