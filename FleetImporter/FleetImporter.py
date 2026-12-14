@@ -751,7 +751,13 @@ class FleetImporter(Processor):
         fleet_token = self.env.get("fleet_api_token")
         fleet_id = self.env.get("team_id")
 
-        if not all([fleet_api_base, fleet_token, fleet_id]):
+        # team_id can't use a truthiness check: 0 (the Unassigned fleet) is
+        # valid, including as an int from a recipe or `defaults write -int`.
+        if (
+            not fleet_api_base
+            or not fleet_token
+            or _is_unresolved_autopkg_value(fleet_id)
+        ):
             raise ProcessorError(
                 "Direct mode requires: fleet_api_base, fleet_api_token, and team_id. "
                 "These can be set via recipe Input variables or AutoPkg preferences:\n"

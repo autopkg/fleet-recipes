@@ -365,6 +365,57 @@ class TestFleetVersion(unittest.TestCase):
         )
 
 
+class TestRequiredTeamIdInput(unittest.TestCase):
+    """team_id 0 is the Unassigned fleet, so it must pass the required check.
+
+    The check used all([...]), which treated an int 0 (a recipe input or
+    `defaults write ... FLEET_TEAM_ID -int 0`) as missing.
+    """
+
+    class _ReachedVersionCheck(Exception):
+        pass
+
+    def _validate(self, team_id):
+        """Run direct mode until the version check; True if validation passed."""
+        with tempfile.NamedTemporaryFile(suffix=".pkg") as pkg:
+            fi = _importer()
+            fi.env = {
+                "pkg_path": pkg.name,
+                "software_title": "Caffeine",
+                "version": "1.0",
+                "fleet_api_base": BASE,
+                "fleet_api_token": "tok",
+                "team_id": team_id,
+            }
+            with mock.patch.object(
+                fi, "_get_fleet_version", side_effect=self._ReachedVersionCheck
+            ):
+                try:
+                    fi._run_direct_upload_workflow()
+                except self._ReachedVersionCheck:
+                    return True
+                except FleetImporter.ProcessorError as e:
+                    if "Direct mode requires" in str(e):
+                        return False
+                    raise
+        self.fail("direct mode neither validated nor rejected the inputs")
+
+    def test_zero_is_accepted(self):
+        for team_id in (0, "0"):
+            with self.subTest(team_id=team_id):
+                self.assertTrue(self._validate(team_id))
+
+    def test_other_ids_are_accepted(self):
+        for team_id in (3, "3"):
+            with self.subTest(team_id=team_id):
+                self.assertTrue(self._validate(team_id))
+
+    def test_missing_is_rejected(self):
+        for team_id in (None, "", "  ", "%FLEET_TEAM_ID%"):
+            with self.subTest(team_id=team_id):
+                self.assertFalse(self._validate(team_id))
+
+
 class TestSoftwareRequestsFleetIdParam(unittest.TestCase):
     """Fleet 4 gets team_id; Fleet 5 gets fleet_id (it returns 422 for team_id)."""
 
