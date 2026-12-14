@@ -6,6 +6,8 @@ A community-maintained repo of AutoPkg recipes for uploading macOS installer pac
 
 Run `autopkg repo-add fleet-recipes` to add this repo.
 
+Already using these recipes? See the [changelog](CHANGELOG.md) for what's changed and anything you need to do after updating.
+
 > **New to AutoPkg with Fleet?** See Fleet's official guide [Using AutoPkg with Fleet](https://fleetdm.com/guides/autopkg-with-fleet) for an end-to-end walkthrough of the workflow these recipes are built around, or watch the 15-minute conference talk [AutoPkg and Fleet](https://youtu.be/kOwkn6D4d90) (MDOYUL 2026).
 
 ### Recipe Dependencies
@@ -98,6 +100,7 @@ The FleetImporter processor additionally outputs variables, which can be used by
 | `pull_request_url` | No | Yes         | The URL of the created pull request.                                                                                                                                                                                |
 | `git_branch` | No | Yes         | The name of the Git branch created for the above pull request.                                                                                                                                                      |
 | `fleet_importer_summary_result` | Yes | Yes         | An AutoPkg summary object that AutoPkg will put in the run summary. This displays in the CLI output of the AutoPkg run, and is additionally put in the file created when a recipe is run with `--report-plist` set. |
+| `fleet_importer_warning_summary_result` | Yes | No          | An AutoPkg summary object listing software titles with packages to review in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when there's something to do. |
 
 ---
 
@@ -384,8 +387,10 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 When a recipe produces a new version, FleetImporter replaces the existing package instead of adding another one. Fleet 4.90 and later allow several packages per software title, so on those versions FleetImporter:
 
 - Replaces the package that has the same `labels_include_any` / `labels_exclude_any` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
-- Adds a separate package, with a warning, if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
-- Replaces the first-added package, with a warning listing the others, if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so you may see this once per title. Delete the listed packages in Fleet if you don't need them.
+- Adds a separate package if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
+- Replaces the first-added package if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so some titles may have leftovers.
+
+In the last two cases, AutoPkg's run summary lists the packages to review. Leftovers are listed on every run until you delete them in Fleet.
 
 ---
 

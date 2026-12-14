@@ -351,7 +351,7 @@ class TestPackageReplacement(unittest.TestCase):
         _, output = self._import(fleet, "3.0", display_name="My App")
         self.assertEqual(fleet.versions(), ["3.0", "2.0"])
         self.assertEqual(fleet.policy_version(), "3.0")
-        self.assertIn(f"App-2.0.pkg (version 2.0, ID: {extra['installer_id']})", output)
+        self.assertIn(f"App-2.0.pkg (version 2.0, ID {extra['installer_id']})", output)
         # Needs installer_id on a title with several packages.
         self.assertEqual(next(iter(fleet.titles.values()))["display_name"], "My App")
         self.assertNotIn("Failed", output)
@@ -372,11 +372,68 @@ class TestPackageReplacement(unittest.TestCase):
         self._import(fleet, "1.0", labels_include_any=["Intel"])
         _, output = self._import(fleet, "1.1", labels_include_any=["Apple silicon"])
         self.assertEqual(fleet.versions(), ["1.0", "1.1"])
-        self.assertIn("none with this recipe's labels", output)
+        self.assertIn("If you changed this recipe's labels", output)
         _, output = self._import(fleet, "2.0", labels_include_any=["Apple silicon"])
         self.assertEqual(fleet.versions(), ["1.0", "2.0"])
         self.assertEqual(fleet.policy_version(), "2.0")
         self.assertNotIn("Warning", output)
+
+    def _warning(self, fi):
+        return fi.env.get("fleet_importer_warning_summary_result")
+
+    def test_leftovers_are_in_the_run_summary_until_deleted(self):
+        fleet = FakeFleet()
+        fleet.add_package("1.0")
+        title, extra = fleet.add_package("2.0")
+        # Once when importing a new version, then again when nothing is new.
+        for _ in range(2):
+            fi, _ = self._import(fleet, "3.0")
+            warning = self._warning(fi)
+            self.assertEqual(warning["data"]["name"], "App")
+            self.assertEqual(warning["data"]["title_id"], str(title["id"]))
+            self.assertEqual(
+                warning["data"]["packages"],
+                f"App-2.0.pkg (version 2.0, ID {extra['installer_id']})",
+            )
+            self.assertIn("Delete", warning["data"]["action"])
+        title["packages"].remove(extra)
+        fi, _ = self._import(fleet, "3.0")
+        self.assertIsNone(self._warning(fi))
+
+    def test_label_mismatch_is_in_the_run_summary_once(self):
+        fleet = FakeFleet()
+        self._import(fleet, "1.0", labels_include_any=["Intel"])
+        fi, _ = self._import(fleet, "1.1", labels_include_any=["Apple silicon"])
+        self.assertIn("labels", self._warning(fi)["data"]["action"])
+        self.assertIn("App-1.0.pkg", self._warning(fi)["data"]["packages"])
+        # Deliberate variants don't warn on every run.
+        for version in ("1.1", "2.0"):
+            fi, _ = self._import(fleet, version, labels_include_any=["Apple silicon"])
+            self.assertIsNone(self._warning(fi))
+
+    def test_warning_summary_is_usable_by_autopkg(self):
+        fleet = FakeFleet()
+        fleet.add_package("1.0")
+        fleet.add_package("2.0")
+        fi, _ = self._import(fleet, "3.0")
+        warning = self._warning(fi)
+        # AutoPkg only reads declared outputs, and calls len() on each value.
+        self.assertIn("fleet_importer_warning_summary_result", fi.output_variables)
+        self.assertEqual(set(warning["report_fields"]), set(warning["data"]))
+        for value in warning["data"].values():
+            self.assertIsInstance(value, str)
+
+    def test_no_warning_summary_when_nothing_needs_attention(self):
+        for multi_package in (False, True):
+            with self.subTest(multi_package=multi_package):
+                fleet = FakeFleet(multi_package)
+                for version in ("1.0", "2.0"):
+                    fi, _ = self._import(
+                        fleet,
+                        version,
+                        fleet_importer_warning_summary_result={"stale": True},
+                    )
+                    self.assertIsNone(self._warning(fi))
 
     def test_include_and_exclude_labels_are_not_confused(self):
         fleet = FakeFleet()
