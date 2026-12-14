@@ -313,6 +313,47 @@ class TestFleetVersion(unittest.TestCase):
         self.assertEqual(self._version("4.95.0"), "4.95.0")
         self.assertEqual(self._version("5.0.0"), "5.0.0")
 
+    def _fallback(self, urlopen):
+        fi = _importer()
+        messages = []
+        fi.output = messages.append
+        with mock.patch.object(FleetImporter.urllib.request, "urlopen", urlopen):
+            version = fi._get_fleet_version(BASE, "tok")
+        return version, messages
+
+    def test_no_warning_when_version_is_known(self):
+        fi = _importer()
+        messages = []
+        fi.output = messages.append
+        fake = _RecordingUrlopen({"version": "5.0.0"})
+        with mock.patch.object(FleetImporter.urllib.request, "urlopen", fake):
+            fi._get_fleet_version(BASE, "tok")
+        self.assertFalse([m for m in messages if "Warning" in m])
+
+    def test_network_error_falls_back_with_warning(self):
+        def fail(*args, **kwargs):
+            raise FleetImporter.urllib.error.URLError("connection refused")
+
+        version, messages = self._fallback(fail)
+        self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
+        self.assertEqual(len(messages), 1)
+        self.assertIn("Warning: Could not determine Fleet server version", messages[0])
+        self.assertIn("connection refused", messages[0])
+        self.assertIn("Fleet 5", messages[0])
+
+    def test_missing_version_falls_back_with_warning(self):
+        version, messages = self._fallback(_RecordingUrlopen({}))
+        self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
+        self.assertIn("no version in response", messages[0])
+
+    def test_non_200_falls_back_with_warning(self):
+        def not_ok(*args, **kwargs):
+            return _FakeResponse({}, status=204)
+
+        version, messages = self._fallback(not_ok)
+        self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
+        self.assertIn("HTTP 204", messages[0])
+
     def test_minimum_is_4_74(self):
         fi = _importer()
         self.assertFalse(fi._is_fleet_minimum_supported("4.73.9"))
