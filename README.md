@@ -413,6 +413,11 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 - Check that `FLEET_API_TOKEN` has software management permissions
 - Ensure `FLEET_TEAM_ID` exists and is accessible with your token
 
+**HTTP 422, 404, or 410 errors from Fleet in direct mode**
+- FleetImporter picks Fleet 4 or Fleet 5 API routes from the server version. Check the `Detected Fleet version` line in the output
+- `Warning: Could not determine Fleet server version` means FleetImporter fell back to the Fleet 4 routes, which a Fleet 5 server rejects (usually with HTTP 422). Check that `FLEET_API_BASE` is reachable and that `/api/v1/fleet/version` responds with your token
+- Snapshot builds (`0.0.0-SNAPSHOT`) are treated as Fleet 5. Snapshots built before Fleet 5 aren't supported; upgrade the server or run a release build
+
 **GitOps mode issues**
 - Verify AWS credentials are configured
 - Check S3 bucket permissions for upload/delete operations
