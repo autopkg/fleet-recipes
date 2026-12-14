@@ -439,10 +439,22 @@ class FleetImporter(Processor):
                     data = json.loads(resp.read().decode())
                     policies = data.get("policies") or []
 
-                    # Search for policy by name
+                    # Search for policy by name, in the target fleet only.
+                    # The list endpoints return only that fleet's policies
+                    # (Fleet 4 puts global ones under inherited_policies;
+                    # Fleet 5.0 leaves them out), but a global policy with
+                    # the same name must never match: Fleet won't attach the
+                    # install automation to it. Global policies report null,
+                    # and Unassigned reports 0, so compare exactly. Fleet 5
+                    # reports team_id null on every policy, so read the
+                    # field for this version.
+                    fleet_key = self._fleet_id_param
                     for policy in policies:
-                        if policy.get("name") == policy_name:
-                            return policy
+                        if policy.get("name") != policy_name:
+                            continue
+                        if fleet_key in policy and policy[fleet_key] != fleet_id:
+                            continue
+                        return policy
         except (
             urllib.error.HTTPError,
             urllib.error.URLError,

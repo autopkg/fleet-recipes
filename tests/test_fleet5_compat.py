@@ -199,6 +199,68 @@ class TestFindExistingPolicy(unittest.TestCase):
         self.assertEqual(reqs[0].full_url, f"{API}/policies?fleet_id=3")
 
 
+class TestFindExistingPolicyFleetGuard(unittest.TestCase):
+    """A global ("All fleets") policy with the same name must never match.
+
+    Fleet won't attach the install automation to a global policy (Fleet 4
+    drops software_title_id; Fleet 5 rejects it), so updating one fails.
+    Fleet 5.0.0 leaves global policies out of /policies?fleet_id=N, but the
+    match is checked anyway. Shapes below match real responses: Fleet 5
+    reports team_id null on every policy and fleet_id null on global ones.
+    """
+
+    SHAPES = {
+        4: (
+            {"id": 21, "name": "Wanted", "team_id": None},
+            lambda fid: {"id": 22, "name": "Wanted", "team_id": fid},
+        ),
+        5: (
+            {"id": 21, "name": "Wanted", "fleet_id": None, "team_id": None},
+            lambda fid: {
+                "id": 22,
+                "name": "Wanted",
+                "fleet_id": fid,
+                "team_id": None,
+            },
+        ),
+    }
+
+    def _find(self, fleet_major, fleet_id, policies):
+        fi = _importer(fleet_major)
+        fake = _RecordingUrlopen({"policies": policies})
+        with mock.patch.object(FleetImporter.urllib.request, "urlopen", fake):
+            return fi._find_existing_policy(BASE, "tok", fleet_id, "Wanted")
+
+    def test_skips_global_policy_with_same_name(self):
+        for major, (global_policy, fleet_policy) in self.SHAPES.items():
+            for fleet_id in (0, 3):
+                for order in ("global first", "global last"):
+                    with self.subTest(major=major, fleet_id=fleet_id, order=order):
+                        policies = [global_policy, fleet_policy(fleet_id)]
+                        if order == "global last":
+                            policies.reverse()
+                        found = self._find(major, fleet_id, policies)
+                        self.assertEqual(found["id"], 22)
+
+    def test_only_global_policy_is_not_a_match(self):
+        for major, (global_policy, _) in self.SHAPES.items():
+            for fleet_id in (0, 3):
+                with self.subTest(major=major, fleet_id=fleet_id):
+                    self.assertIsNone(self._find(major, fleet_id, [global_policy]))
+
+    def test_skips_policy_from_another_fleet(self):
+        for major, (_, fleet_policy) in self.SHAPES.items():
+            with self.subTest(major=major):
+                self.assertIsNone(self._find(major, 3, [fleet_policy(5)]))
+
+    def test_unassigned_does_not_match_global(self):
+        # Unassigned is 0 and global is null; a falsy check would mix them up.
+        for major, (global_policy, fleet_policy) in self.SHAPES.items():
+            with self.subTest(major=major):
+                found = self._find(major, 0, [global_policy, fleet_policy(0)])
+                self.assertEqual(found["id"], 22)
+
+
 class TestNullListResponses(unittest.TestCase):
     """Fleet returns {"policies": null} / {"software_titles": null} when empty.
 
