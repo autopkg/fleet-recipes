@@ -33,6 +33,19 @@ Mode is controlled by the `GITOPS_MODE` input variable (default: `false`). Users
     ```
   - Direct mode uses only native Python libraries (no external dependencies)
 
+## Upgrading
+
+### `FLEET_TEAM_ID` = 0 now targets the Unassigned fleet
+
+In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
+
+After upgrading, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing. If you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
+
+1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
+2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template).
+
+Nothing changes if `FLEET_TEAM_ID` is any other fleet, or in GitOps mode.
+
 ---
 
 ## Recipe variables
@@ -375,7 +388,7 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
 5. **Policy scope**:
-   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package
+   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, see [Upgrading](#upgrading)
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
