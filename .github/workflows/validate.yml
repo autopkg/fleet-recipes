@@ -2,7 +2,8 @@ name: Validate Recipes and Processor
 
 on:
   pull_request:
-    branches: [ main ]
+    # release/** branches collect several PRs to merge into main together.
+    branches: [ main, 'release/**' ]
 
 jobs:
   validate-python:
