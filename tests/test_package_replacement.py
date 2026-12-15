@@ -81,14 +81,16 @@ class _Response:
 
 
 class FakeFleet:
-    """In-memory Fleet API. multi_package=False behaves like Fleet before 4.90.
+    """In-memory Fleet API. multi_package=False behaves like Fleet before 4.90,
+    and fleet5=True like Fleet 5, which renamed team_id to fleet_id.
 
     A package file's contents are "<bundle id> <version>", which stands in for
     the metadata Fleet reads from a real installer.
     """
 
-    def __init__(self, multi_package=True):
-        self.multi_package = multi_package
+    def __init__(self, multi_package=True, fleet5=False):
+        self.multi_package = multi_package or fleet5
+        self.fleet5 = fleet5
         self.titles = {}
         self.policies = {}
         self.requests = []
@@ -138,7 +140,14 @@ class FakeFleet:
         method = req.get_method()
         self.requests.append((method, path))
         if path == "/version":
-            return _Response({"version": "4.96.0" if self.multi_package else "4.89.3"})
+            version = "4.96.0" if self.multi_package else "4.89.3"
+            return _Response({"version": "5.0.0" if self.fleet5 else version})
+        if self.fleet5:
+            fields = set(query)
+            if req.data and "multipart" in (req.get_header("Content-type") or ""):
+                fields |= set(self._form(req))
+            if "team_id" in fields:
+                self._error(req, 422, "team_id is no longer supported, use fleet_id")
         if path == "/software/titles":
             return _Response({"software_titles": self._search(query) or None})
         if path == "/software/package":
@@ -149,7 +158,8 @@ class FakeFleet:
             if method == "PATCH":
                 return self._edit(req, title)
             return _Response({"software_title": self._render(title)})
-        if re.fullmatch(r"/teams/\d+/policies(/\d+)?", path):
+        policies = r"/policies(/\d+)?" if self.fleet5 else r"/teams/\d+/policies(/\d+)?"
+        if re.fullmatch(policies, path):
             return self._policy(req, method, path)
         raise AssertionError(f"unexpected request: {method} {path}")
 
@@ -262,6 +272,8 @@ class FakeFleet:
         if method == "GET":
             return _Response({"policies": list(self.policies.values())})
         body = json.loads(req.data)
+        if self.fleet5 and method == "POST" and "automation_type" not in body:
+            self._error(req, 422, "software_title_id requires automation_type")
         if method == "PATCH":
             policy = self.policies[int(path.rsplit("/", 1)[1])]
         else:
@@ -330,6 +342,28 @@ class TestPackageReplacement(unittest.TestCase):
                 self.assertIn("2.0", next(iter(fleet.policies.values()))["query"])
                 self.assertIn("fleet_importer_summary_result", fi.env)
                 self.assertNotIn("Warning", output)
+
+    def test_fleet_5(self):
+        """Fleet 5 rejects team_id, so every request has to use fleet_id."""
+        fleet = FakeFleet(fleet5=True)
+        self._import(fleet, "1.0", display_name="My App")
+        fi, output = self._import(fleet, "2.0", display_name="My App")
+        self.assertEqual(fleet.versions(), ["2.0"])
+        self.assertEqual(fleet.policy_version(), "2.0")
+        self.assertIn("PATCH", [method for method, _ in fleet.requests])
+        self.assertNotIn("Warning", output)
+        self.assertNotIn("Failed", output)
+
+        _, extra = fleet.add_package("2.5")
+        fi, output = self._import(fleet, "3.0", display_name="My App")
+        self.assertEqual(fleet.versions(), ["3.0", "2.5"])
+        self.assertEqual(fleet.policy_version(), "3.0")
+        self.assertEqual(next(iter(fleet.titles.values()))["display_name"], "My App")
+        self.assertIn(
+            str(extra["installer_id"]),
+            fi.env["fleet_importer_warning_summary_result"]["data"]["packages"],
+        )
+        self.assertNotIn("Failed", output)
 
     def test_first_import_creates_package(self):
         fleet = FakeFleet()

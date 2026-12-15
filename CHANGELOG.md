@@ -11,6 +11,31 @@ autopkg update-trust-info YourRecipe.fleet
 
 ## Unreleased
 
+### Fleet 5 support (direct mode)
+
+FleetImporter now detects your Fleet server's version and uses the Fleet 5 API on Fleet 5, which renamed teams to fleets. Fleet 4.74 is still the minimum.
+
+**Action needed**
+
+- **Update these recipes before you upgrade your server to Fleet 5.** Earlier FleetImporter versions don't work with Fleet 5 in direct mode.
+- Your settings don't change. Keep using `FLEET_TEAM_ID`, which now holds a fleet ID.
+- If the version check fails, FleetImporter assumes Fleet 4.74 and says so in its output. See [Troubleshooting](README.md#troubleshooting).
+
+GitOps mode isn't affected.
+
+### `FLEET_TEAM_ID` = 0 now targets the Unassigned fleet (direct mode)
+
+In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
+
+After updating, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing.
+
+**Action needed** if you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
+
+1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
+2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template).
+
+Nothing changes if `FLEET_TEAM_ID` is any other fleet.
+
 ### New versions replace the old package again (direct mode, Fleet 4.90+)
 
 Fleet 4.90 and later let a software title hold several packages. On those versions, FleetImporter added a package for every new version instead of replacing the old one, and auto-update policies could keep installing the oldest one. New versions now replace the existing package, and policies install the version the recipe just imported.
