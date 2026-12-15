@@ -336,7 +336,7 @@ class TestPackageReplacement(unittest.TestCase):
             "version": version,
             "fleet_api_base": BASE,
             "fleet_api_token": "tok",
-            "team_id": "3",
+            "fleet_id": "3",
             "automatic_update": True,
             **env,
         }
@@ -396,7 +396,7 @@ class TestPackageReplacement(unittest.TestCase):
                 self._add_global_policy(fleet, name="someone-elses-policy")
                 # New version, then a rerun with nothing new.
                 for version in ("1.0", "1.0"):
-                    fi, output = self._import(fleet, version, team_id="0")
+                    fi, output = self._import(fleet, version, fleet_id="0")
                     warning = fi.env["fleet_importer_policy_warning_summary_result"]
                     self.assertEqual(warning["data"]["policy_id"], str(old["id"]))
                     self.assertEqual(warning["data"]["policy"], old["name"])
@@ -411,7 +411,7 @@ class TestPackageReplacement(unittest.TestCase):
                 self.assertEqual(len(fleet.global_policies), 2)
 
                 del fleet.global_policies[old["id"]]
-                fi, _ = self._import(fleet, "1.0", team_id="0")
+                fi, _ = self._import(fleet, "1.0", fleet_id="0")
                 self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
 
     def test_global_policies_only_checked_for_fleet_0(self):
@@ -422,14 +422,14 @@ class TestPackageReplacement(unittest.TestCase):
                 fi, _ = self._import(fleet, "1.0")
                 self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
                 self.assertEqual(fleet.global_lookups, 0)
-                fi, _ = self._import(fleet, "2.0", team_id="0", automatic_update=False)
+                fi, _ = self._import(fleet, "2.0", fleet_id="0", automatic_update=False)
                 self.assertEqual(fleet.global_lookups, 0)
 
     def test_failed_global_policy_check_does_not_stop_the_run(self):
         fleet = FakeFleet()
         self._add_global_policy(fleet)
         fleet.global_policies_error = 403
-        fi, output = self._import(fleet, "1.0", team_id="0")
+        fi, output = self._import(fleet, "1.0", fleet_id="0")
         self.assertIn("Could not check for an old global policy", output)
         self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
         self.assertEqual(fleet.policy_version(), "1.0")

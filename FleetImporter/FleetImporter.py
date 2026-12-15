@@ -117,9 +117,13 @@ class FleetImporter(Processor):
             "required": False,
             "description": "Fleet API token (Bearer) (required for direct mode).",
         },
+        "fleet_id": {
+            "required": False,
+            "description": "Fleet ID to upload the package to (required for direct mode; 0 is Unassigned). If not set, read from the FLEET_ID preference. Sent to Fleet as team_id on Fleet 4 and fleet_id on Fleet 5.",
+        },
         "team_id": {
             "required": False,
-            "description": "Fleet ID to attach the uploaded package to (required for direct mode). Sent to Fleet as team_id on Fleet 4 and fleet_id on Fleet 5.",
+            "description": "Deprecated: use fleet_id. Read from the FLEET_TEAM_ID preference if not set.",
         },
         # --- GitOps mode ---
         "gitops_mode": {
@@ -159,10 +163,16 @@ class FleetImporter(Processor):
             "default": "platforms/macos/policies",
             "description": "Directory for auto-update policy YAMLs within GitOps repo (default: platforms/macos/policies). Use FLEET_GITOPS_POLICIES_DIR environment variable.",
         },
+        # No "default" on these two: AutoPkg would fill it in, and the
+        # deprecated name would always look set. _resolve_renamed_settings()
+        # applies the default.
+        "gitops_fleet_yaml_path": {
+            "required": False,
+            "description": "Path to the fleet YAML file within the GitOps repo, e.g. fleets/fleet-name.yml (default: fleets/workstations.yml). If not set, read from the FLEET_GITOPS_FLEET_YAML_PATH preference.",
+        },
         "gitops_team_yaml_path": {
             "required": False,
-            "default": "fleets/workstations.yml",
-            "description": "Path to fleet YAML file within GitOps repo (default: fleets/workstations.yml), e.g., fleets/fleet-name.yml. Use FLEET_GITOPS_TEAM_YAML_PATH environment variable.",
+            "description": "Deprecated: use gitops_fleet_yaml_path. Read from FLEET_GITOPS_TEAM_YAML_PATH if not set.",
         },
         "github_token": {
             "required": False,
@@ -284,8 +294,11 @@ class FleetImporter(Processor):
         "fleet_importer_summary_result": {
             "description": "Summary of the FleetImporter run. This variable is ingested by AutoPkg's own `summary_results`, and outputted into the PLIST report created when running AutoPkg with `--report-plist`. Note that this variable will only be set when a package is uploaded to Fleet (direct mode) or a pull request is created (GitOps mode)."
         },
+        "fleet_importer_deprecation_summary_result": {
+            "description": "Deprecated settings this recipe still uses, and what to rename them to, shown in AutoPkg's run summary and report plist. Only set when one is in use."
+        },
         "fleet_importer_policy_warning_summary_result": {
-            "description": "Old global auto-update policies to delete in Fleet, shown in AutoPkg's run summary and report plist. Only set when one is found (direct mode, FLEET_TEAM_ID 0 with automatic_update)."
+            "description": "Old global auto-update policies to delete in Fleet, shown in AutoPkg's run summary and report plist. Only set when one is found (direct mode, FLEET_ID 0 with automatic_update)."
         },
         "fleet_importer_warning_summary_result": {
             "description": "Software titles with packages that need attention in Fleet, shown in AutoPkg's run summary and report plist. Only set when there's something to do (direct mode, Fleet 4.90+)."
@@ -476,7 +489,7 @@ class FleetImporter(Processor):
     ):
         """Warn if an old global policy has this auto-update policy's name.
 
-        Before Fleet 5 support, FLEET_TEAM_ID 0 created the auto-update policy as
+        Before Fleet 5 support, fleet ID 0 created the auto-update policy as
         a global ("All fleets") policy, which never installed anything. It now
         goes in Unassigned, and the old global policy is left behind, reporting
         hosts as failing. Warn on every run until it's deleted, and set
@@ -766,6 +779,8 @@ class FleetImporter(Processor):
         self.env.pop("fleet_importer_summary_result", None)
         self.env.pop("fleet_importer_warning_summary_result", None)
         self.env.pop("fleet_importer_policy_warning_summary_result", None)
+        self.env.pop("fleet_importer_deprecation_summary_result", None)
+        self._resolve_renamed_settings(gitops_mode)
 
         if gitops_mode:
             self._run_gitops_workflow()
@@ -774,8 +789,6 @@ class FleetImporter(Processor):
                 self.env["fleet_api_token"] = self.env.get("FLEET_API_TOKEN")
             if _is_unresolved_autopkg_value(self.env.get("fleet_api_base")):
                 self.env["fleet_api_base"] = self.env.get("FLEET_API_BASE")
-            if _is_unresolved_autopkg_value(self.env.get("team_id")):
-                self.env["team_id"] = self.env.get("FLEET_TEAM_ID")
             self._run_direct_upload_workflow()
 
         # Only report a summary when something was actually imported; skip
@@ -784,6 +797,85 @@ class FleetImporter(Processor):
         # post-run webhook) don't see false "new items imported" reports.
         if self._import_occurred:
             self._build_run_summary()
+
+    # Settings renamed to match Fleet 5, which calls teams "fleets":
+    # (new input, new preference, old input, old preference, default, mode).
+    # The old names keep working, with a deprecation warning.
+    RENAMED_SETTINGS = (
+        ("fleet_id", "FLEET_ID", "team_id", "FLEET_TEAM_ID", None, "direct"),
+        (
+            "gitops_fleet_yaml_path",
+            "FLEET_GITOPS_FLEET_YAML_PATH",
+            "gitops_team_yaml_path",
+            "FLEET_GITOPS_TEAM_YAML_PATH",
+            "fleets/workstations.yml",
+            "gitops",
+        ),
+    )
+
+    def _resolve_renamed_settings(self, gitops_mode: bool):
+        """Set each renamed input from its new or old name.
+
+        For each name, a processor argument beats a preference or recipe Input
+        variable. If the new and old names are both set to different values,
+        stop: guessing could upload to the wrong fleet. Old names in use are
+        listed in fleet_importer_deprecation_summary_result, which AutoPkg shows
+        in its run summary on every run, since processor output is hidden by
+        default.
+        """
+        mode = "gitops" if gitops_mode else "direct"
+        renames = []
+        for (
+            new_arg,
+            new_pref,
+            old_arg,
+            old_pref,
+            default,
+            used_in,
+        ) in self.RENAMED_SETTINGS:
+            if used_in != mode:
+                continue
+
+            def first_set(*keys):
+                for key in keys:
+                    value = self.env.get(key)
+                    if not _is_unresolved_autopkg_value(value):
+                        return key, value
+                return None, None
+
+            new_key, new_value = first_set(new_arg, new_pref)
+            old_key, old_value = first_set(old_arg, old_pref)
+            renames += [
+                f"{key} to {new}"
+                for key, new in ((old_arg, new_arg), (old_pref, new_pref))
+                if not _is_unresolved_autopkg_value(self.env.get(key))
+            ]
+            if new_key and old_key and str(new_value).strip() != str(old_value).strip():
+                raise ProcessorError(
+                    f"{new_key} is {new_value!r} but {old_key} is {old_value!r}. "
+                    f"{old_key} is the old name for {new_key}, so FleetImporter "
+                    f"can't tell which you want. Remove {old_key} from your AutoPkg "
+                    "preferences and recipe overrides, and set only the new name."
+                )
+            value = new_value if new_key else old_value
+            self.env[new_arg] = default if value is None else value
+
+        if not renames:
+            return
+        self.output(
+            "Warning: Deprecated FleetImporter settings: rename "
+            f"{', '.join(renames)} in your AutoPkg preferences and recipe overrides."
+        )
+        recipe = os.path.basename(self.env.get("RECIPE_PATH", "")) or str(
+            self.env.get("software_title", "")
+        )
+        recipe = re.sub(r"\.recipe(\.yaml|\.plist)?$", "", recipe)
+        self.env["fleet_importer_deprecation_summary_result"] = {
+            "summary_text": "The following recipes use deprecated FleetImporter "
+            "settings. Rename them in your AutoPkg preferences and recipe overrides:",
+            "report_fields": ["recipe", "rename"],
+            "data": {"recipe": recipe, "rename": ", ".join(renames)},
+        }
 
     def _build_run_summary(self):
         gitops_mode = bool(self.env.get("gitops_mode", False))
@@ -840,9 +932,9 @@ class FleetImporter(Processor):
         # Validate required direct mode parameters
         fleet_api_base = self.env.get("fleet_api_base")
         fleet_token = self.env.get("fleet_api_token")
-        fleet_id = self.env.get("team_id")
+        fleet_id = self.env.get("fleet_id")
 
-        # team_id can't use a truthiness check: 0 (the Unassigned fleet) is
+        # fleet_id can't use a truthiness check: 0 (the Unassigned fleet) is
         # valid, including as an int from a recipe or `defaults write -int`.
         if (
             not fleet_api_base
@@ -850,16 +942,21 @@ class FleetImporter(Processor):
             or _is_unresolved_autopkg_value(fleet_id)
         ):
             raise ProcessorError(
-                "Direct mode requires: fleet_api_base, fleet_api_token, and team_id. "
+                "Direct mode requires: fleet_api_base, fleet_api_token, and fleet_id. "
                 "These can be set via recipe Input variables or AutoPkg preferences:\n"
                 "  defaults write com.github.autopkg FLEET_API_BASE 'https://fleet.example.com'\n"
                 "  defaults write com.github.autopkg FLEET_API_TOKEN 'your-token'\n"
-                "  defaults write com.github.autopkg FLEET_TEAM_ID '1'"
+                "  defaults write com.github.autopkg FLEET_ID '1'"
             )
 
         # Now safe to use - strip/convert values
         fleet_api_base = fleet_api_base.rstrip("/")
-        fleet_id = int(fleet_id)
+        try:
+            fleet_id = int(fleet_id)
+        except (TypeError, ValueError):
+            raise ProcessorError(
+                f"fleet_id must be a number (0 for Unassigned), not {fleet_id!r}."
+            )
 
         # Fleet deployment options
         self_service = bool(self.env.get("self_service", False))
@@ -1374,7 +1471,7 @@ class FleetImporter(Processor):
             "gitops_policies_dir", "platforms/macos/policies"
         )
         gitops_fleet_yaml_path = self._validate_autopkg_input(
-            "gitops_team_yaml_path", "fleets/workstations.yml"
+            "gitops_fleet_yaml_path", "fleets/workstations.yml"
         )
         github_repo_base_branch = self._validate_autopkg_input(
             "github_repo_base_branch", "main"

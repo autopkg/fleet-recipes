@@ -15,7 +15,8 @@ This validates:
 9. FLEET_GITOPS_* directories must match Fleet's repo layout
    (software: platforms/macos/software, scripts: platforms/macos/scripts,
    icons: platforms/all/icons, policies: platforms/macos/policies)
-10. FLEET_GITOPS_TEAM_YAML_PATH must be set to "fleets/workstations.yml"
+10. Recipes don't set the fleet ID or fleet YAML path, old or new names
+    (FleetImporter reads FLEET_ID and FLEET_GITOPS_FLEET_YAML_PATH itself)
 11. Categories use only supported values
 12. Process arguments: lowercase Input variables auto-pass (preferred) or use %UPPERCASE% (legacy)
 13. Vendor folder structure
@@ -65,7 +66,6 @@ class StyleGuideValidator:
         "FLEET_GITOPS_SCRIPTS_DIR": "platforms/macos/scripts",
         "FLEET_GITOPS_ICONS_DIR": "platforms/all/icons",
         "FLEET_GITOPS_POLICIES_DIR": "platforms/macos/policies",
-        "FLEET_GITOPS_TEAM_YAML_PATH": "fleets/workstations.yml",
     }
 
     # GitOps Process arguments -> the %MACRO% they must reference.
@@ -74,8 +74,23 @@ class StyleGuideValidator:
         "gitops_scripts_dir": "%FLEET_GITOPS_SCRIPTS_DIR%",
         "gitops_icons_dir": "%FLEET_GITOPS_ICONS_DIR%",
         "gitops_policies_dir": "%FLEET_GITOPS_POLICIES_DIR%",
-        "gitops_team_yaml_path": "%FLEET_GITOPS_TEAM_YAML_PATH%",
     }
+
+    # FleetImporter reads these from AutoPkg preferences and overrides itself.
+    # A recipe that sets them overrides the user's preference (recipe Input
+    # beats preferences), and one that references %FLEET_ID% makes AutoPkg log
+    # "Use of undefined key" for everyone who hasn't set it. The TEAM names are
+    # the deprecated spellings.
+    FLEET_SETTINGS = (
+        "fleet_id",
+        "FLEET_ID",
+        "team_id",
+        "FLEET_TEAM_ID",
+        "gitops_fleet_yaml_path",
+        "FLEET_GITOPS_FLEET_YAML_PATH",
+        "gitops_team_yaml_path",
+        "FLEET_GITOPS_TEAM_YAML_PATH",
+    )
 
     def __init__(self):
         self.errors = []
@@ -526,6 +541,25 @@ class StyleGuideValidator:
                 print(f"   ❌ {var_name}: '{value}' (must be '{expected}')")
             else:
                 print(f"   ✅ {var_name}: '{expected}'")
+        self.validate_no_fleet_settings(recipe_path, "Input", input_section)
+
+    def validate_no_fleet_settings(self, recipe_path, section, values):
+        """Recipes must leave the fleet ID and fleet YAML path to the user."""
+        for name in self.FLEET_SETTINGS:
+            if name in values:
+                self.errors.append(
+                    f"{recipe_path}: Remove {name} from {section}. FleetImporter "
+                    "reads FLEET_ID and FLEET_GITOPS_FLEET_YAML_PATH from AutoPkg "
+                    "preferences and overrides."
+                )
+                print(f"   ❌ {section} {name}: must not be set in recipes")
+        text = " ".join(str(v) for v in values.values())
+        for name in self.FLEET_SETTINGS:
+            if f"%{name}%" in text:
+                self.errors.append(
+                    f"{recipe_path}: {section} must not reference %{name}%"
+                )
+                print(f"   ❌ {section}: references %{name}%")
 
     def validate_process_arguments(self, recipe_path, args, is_combined):
         """Validate Process section arguments reference Input variables correctly.
@@ -571,6 +605,8 @@ class StyleGuideValidator:
             )
         else:
             print(f"   ✅ Process automatic_install: omitted (auto-passed from Input)")
+
+        self.validate_no_fleet_settings(recipe_path, "Process arguments", args)
 
         # Check combined recipe Process arguments (includes GitOps support)
         if is_combined:
@@ -629,7 +665,7 @@ class StyleGuideValidator:
                 "   ✅ FLEET_GITOPS_* directories match Fleet's repo layout in GitOps recipes"
             )
             print(
-                "   ✅ FLEET_GITOPS_TEAM_YAML_PATH set to 'fleets/workstations.yml' in GitOps recipes"
+                "   ✅ Fleet ID and fleet YAML path left to preferences and overrides"
             )
             print("   ✅ Categories use only supported values (when specified)")
             print(
