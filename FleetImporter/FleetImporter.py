@@ -211,7 +211,20 @@ class FleetImporter(Processor):
         "automatic_install": {
             "required": False,
             "default": False,
-            "description": "macOS-only: automatically install on hosts that don't have this software.",
+            "description": (
+                "macOS-only: automatically install on hosts that don't have this "
+                "software. Direct mode: Fleet adds an install policy when the title "
+                "is first created. GitOps mode: FleetImporter writes an install "
+                "policy next to the auto-update policy."
+            ),
+        },
+        "setup_experience": {
+            "required": False,
+            "default": False,
+            "description": (
+                "GitOps mode only: install this software on new Macs during "
+                "setup (Fleet's setup experience). Direct mode ignores it."
+            ),
         },
         "labels_include_any": {
             "required": False,
@@ -771,6 +784,64 @@ class FleetImporter(Processor):
         # Return repo-relative path for Git operations
         return f"{policies_dir}/{policy_filename}"
 
+    def _create_install_policy_gitops(
+        self,
+        repo_dir: str,
+        policies_dir: str,
+        software_title: str,
+        pkg_path: str,
+        hash_sha256: str,
+    ):
+        """Write a policy that installs the package on Macs that don't have it.
+
+        This is what Fleet creates itself when a package is uploaded with
+        automatic_install in direct mode: same name, description and query,
+        so a fleet moving from direct mode to GitOps keeps one policy.
+
+        Args:
+            repo_dir: Path to Git repository
+            policies_dir: Repo-relative directory for policy YAMLs
+            software_title: Software title
+            pkg_path: Path to package file for bundle ID extraction
+            hash_sha256: SHA-256 hash of the package, for install_software
+
+        Returns:
+            Repo-relative path of the policy YAML, or None if the package has
+            no bundle ID to check for.
+        """
+        bundle_id = self._extract_bundle_id_from_pkg(Path(pkg_path))
+        if not bundle_id:
+            self.output(
+                "Warning: Could not extract a bundle ID from the package, so "
+                "FleetImporter can't tell which Macs are missing it. Skipping "
+                "the install policy."
+            )
+            return None
+
+        safe_bundle_id = bundle_id.replace("'", "''")
+        policy_yaml = {
+            "name": f"[Install software] {software_title} (pkg)",
+            "query": f"SELECT 1 FROM apps WHERE bundle_identifier = '{safe_bundle_id}';",
+            "description": (
+                f"Policy triggers automatic install of {software_title} on each "
+                "host that's missing this software. Managed by AutoPkg."
+            ),
+            "resolution": f"This device will automatically install {software_title}",
+            "platform": "darwin",
+            "critical": False,
+            "install_software": {
+                "hash_sha256": hash_sha256,
+            },
+        }
+
+        policies_path = Path(repo_dir) / policies_dir
+        policies_path.mkdir(parents=True, exist_ok=True)
+        policy_filename = f"{self._slugify(software_title)}-install.yml"
+        self.output(f"Writing install policy to: {policies_dir}/{policy_filename}")
+        # Fleet expects a list of policies in a file referenced via `path:`.
+        self._write_yaml(policies_path / policy_filename, [policy_yaml])
+        return f"{policies_dir}/{policy_filename}"
+
     def main(self):
         # Check if GitOps mode is enabled
         gitops_mode = bool(self.env.get("gitops_mode", False))
@@ -961,6 +1032,14 @@ class FleetImporter(Processor):
         # Fleet deployment options
         self_service = bool(self.env.get("self_service", False))
         automatic_install = bool(self.env.get("automatic_install", False))
+        if self.env.get("setup_experience"):
+            # Fleet's API only sets install-during-setup by replacing the whole
+            # setup software list for a fleet, so direct mode leaves it alone.
+            self.output(
+                "Warning: setup_experience only works in GitOps mode. In direct "
+                "mode, choose setup software in Fleet under Controls > Setup "
+                "experience."
+            )
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
         categories = list(self.env.get("categories", []))
@@ -1498,6 +1577,7 @@ class FleetImporter(Processor):
         # Fleet deployment options
         self_service = bool(self.env.get("self_service", True))
         automatic_install = bool(self.env.get("automatic_install", False))
+        setup_experience = bool(self.env.get("setup_experience", False))
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
         categories = list(self.env.get("categories", []))
@@ -1720,11 +1800,40 @@ class FleetImporter(Processor):
                 package_yaml_path,
                 software_title,
                 self_service,
-                automatic_install,
+                setup_experience,
                 labels_include_any,
                 labels_exclude_any,
                 categories,
             )
+
+            # Create the install policy if automatic_install is on. Fleet's
+            # GitOps package format has no automatic_install key: a policy with
+            # install_software is how GitOps installs software that's missing.
+            install_policy_yaml_path = None
+            if automatic_install:
+                self.output(
+                    "Automatic install enabled - creating install policy YAML..."
+                )
+                try:
+                    install_policy_yaml_path = self._create_install_policy_gitops(
+                        temp_dir,
+                        gitops_policies_dir,
+                        software_title,
+                        pkg_path,
+                        hash_sha256,
+                    )
+                    if install_policy_yaml_path:
+                        self._add_policy_to_fleet_yaml(
+                            fleet_yaml_path,
+                            f"../{install_policy_yaml_path}",
+                            software_title,
+                            kind="install policy",
+                        )
+                except Exception as e:
+                    self.output(
+                        f"Warning: Failed to create install policy YAML: {e}. "
+                        "Package upload succeeded, but policy creation failed."
+                    )
 
             # Create auto-update policy if enabled
             policy_yaml_path = None
@@ -1771,6 +1880,7 @@ class FleetImporter(Processor):
                 icon_repo_path,
                 policy_yaml_path,
                 script_repo_paths,
+                install_policy_yaml_path,
             )
             self.env["git_branch"] = branch_name
 
@@ -2923,14 +3033,9 @@ class FleetImporter(Processor):
         """
         try:
             if not yaml_path.exists():
-                # Return empty structure if file doesn't exist
-                return {"software": []}
+                return {}
             with open(yaml_path, "r") as f:
-                data = yaml.safe_load(f) or {}
-                # Ensure software array exists
-                if "software" not in data:
-                    data["software"] = []
-                return data
+                return yaml.safe_load(f) or {}
         except (yaml.YAMLError, IOError) as e:
             raise ProcessorError(f"Failed to read YAML file {yaml_path}: {e}")
 
@@ -3103,7 +3208,7 @@ class FleetImporter(Processor):
         package_yaml_relative_path: str,
         software_title: str,
         self_service: bool,
-        automatic_install: bool,
+        setup_experience: bool,
         labels_include_any: list,
         labels_exclude_any: list,
         categories: list,
@@ -3115,7 +3220,10 @@ class FleetImporter(Processor):
             package_yaml_relative_path: Relative path to package YAML
             software_title: Software title (for logging)
             self_service: Self-service flag
-            automatic_install: Automatic install flag (setup_experience in Fleet)
+            setup_experience: Install during Fleet's setup experience. Only
+                written when True: an existing setup_experience key is left as
+                it is, so turning this off never removes one set by hand or by
+                an older FleetImporter.
             labels_include_any: Include labels
             labels_exclude_any: Exclude labels
             categories: List of category names for grouping software
@@ -3125,10 +3233,11 @@ class FleetImporter(Processor):
         """
         data = self._read_yaml(fleet_yaml_path)
 
-        # Ensure software section exists
-        if "software" not in data:
+        # Ensure the software section exists. A bare `software:` or
+        # `packages:` key parses as None.
+        if data.get("software") is None:
             data["software"] = {}
-        if "packages" not in data["software"]:
+        if data["software"].get("packages") is None:
             data["software"]["packages"] = []
 
         packages_list = data["software"]["packages"]
@@ -3149,7 +3258,7 @@ class FleetImporter(Processor):
         # Add optional fields according to Fleet docs
         if categories:
             new_entry["categories"] = categories
-        if automatic_install:
+        if setup_experience:
             new_entry["setup_experience"] = True
         if labels_include_any:
             new_entry["labels_include_any"] = labels_include_any
@@ -3173,8 +3282,9 @@ class FleetImporter(Processor):
         fleet_yaml_path: Path,
         policy_yaml_relative_path: str,
         software_title: str,
+        kind: str = "auto-update policy",
     ):
-        """Add an auto-update policy reference to the fleet YAML.
+        """Add a policy reference to the fleet YAML.
 
         Fleet only honors the `install_software` policy automation when the
         policy is defined in the same fleet that defines the software
@@ -3186,6 +3296,7 @@ class FleetImporter(Processor):
             policy_yaml_relative_path: Path to the policy YAML relative to the
                 fleet YAML (e.g., ../platforms/macos/policies/chrome.yml)
             software_title: Software title (for logging)
+            kind: What the policy is (for logging)
 
         Raises:
             ProcessorError: If YAML update fails
@@ -3207,11 +3318,11 @@ class FleetImporter(Processor):
                 and entry.get("path") == policy_yaml_relative_path
             ):
                 self.output(
-                    f"Fleet YAML already references auto-update policy for {software_title}"
+                    f"Fleet YAML already references {kind} for {software_title}"
                 )
                 return
 
-        self.output(f"Adding auto-update policy reference for {software_title}")
+        self.output(f"Adding {kind} reference for {software_title}")
         policies_list.append({"path": policy_yaml_relative_path})
         data["policies"] = policies_list
         self._write_yaml(fleet_yaml_path, data)
@@ -3227,6 +3338,7 @@ class FleetImporter(Processor):
         icon_path: str = None,
         policy_yaml_path: str = None,
         script_paths: list = None,
+        install_policy_yaml_path: str = None,
     ):
         """Create Git branch, commit changes, and push to remote.
 
@@ -3244,6 +3356,8 @@ class FleetImporter(Processor):
             script_paths: Optional list of repo-root-relative paths to script/
                 query files referenced by the package YAML (e.g.,
                 platforms/macos/scripts/chrome-postinstall.sh)
+            install_policy_yaml_path: Optional repo-root-relative path to the
+                install policy YAML (written when automatic_install is on)
 
         Raises:
             ProcessorError: If Git operations fail
@@ -3283,6 +3397,8 @@ class FleetImporter(Processor):
             # Add policy file if provided (already repo-root-relative)
             if policy_yaml_path:
                 files_to_add.append(policy_yaml_path)
+            if install_policy_yaml_path:
+                files_to_add.append(install_policy_yaml_path)
 
             # Add script/query files if provided (already repo-root-relative)
             if script_paths:

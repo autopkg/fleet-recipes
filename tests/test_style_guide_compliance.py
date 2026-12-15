@@ -184,6 +184,7 @@ class StyleGuideValidator:
 
         # Validate AUTOMATIC_INSTALL requirement
         self.validate_automatic_install(recipe_path, input_section)
+        self.validate_setup_experience(recipe_path, input_section)
 
         # Validate GITOPS_MODE exists for combined recipes
         if is_combined:
@@ -425,6 +426,20 @@ class StyleGuideValidator:
             print(f"   ❌ self_service: {self_service} (must be true)")
         else:
             print(f"   ✅ self_service: true")
+
+    def validate_setup_experience(self, recipe_path, input_section):
+        """Validate setup_experience is absent or false: it's each admin's choice."""
+        if (
+            "setup_experience" in input_section
+            and input_section["setup_experience"] is not False
+        ):
+            self.errors.append(
+                f"{recipe_path}: setup_experience must be false or omitted, "
+                f"got {input_section['setup_experience']}"
+            )
+            print(
+                f"   ❌ setup_experience: {input_section['setup_experience']} (must be false)"
+            )
 
     def validate_automatic_install(self, recipe_path, input_section):
         """Validate automatic_install (lowercase, preferred) or AUTOMATIC_INSTALL (legacy) is set to false."""
