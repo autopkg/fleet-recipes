@@ -80,6 +80,20 @@ class _Response:
         return False
 
 
+# Categories a new fleet gets: Fleet 4.90+ and Fleet 4.74.
+EMOJI_CATEGORIES = [
+    "🖥️ Productivity",
+    "🌎 Browsers",
+    "👬 Communication",
+    "🧰 Developer tools",
+    "🔐 Security",
+    "🛠️ Utilities",
+    "🛟 Support",
+]
+PLAIN_CATEGORIES = ["Browsers", "Communication", "Developer tools", "Productivity"]
+LEGACY = {name.split(" ", 1)[1]: name for name in EMOJI_CATEGORIES}
+
+
 class FakeFleet:
     """In-memory Fleet API. multi_package=False behaves like Fleet before 4.90,
     and fleet5=True like Fleet 5, which renamed team_id to fleet_id.
@@ -99,6 +113,10 @@ class FakeFleet:
         self.global_lookups = 0
         self.requests = []
         self._next_id = 100
+        # The fleet's categories, as stored.
+        self.categories = list(EMOJI_CATEGORIES)
+        # Fleet's upload and edit responses list the categories it saved.
+        self.categories_in_response = True
 
     def new_id(self):
         self._next_id += 1
@@ -243,8 +261,35 @@ class FakeFleet:
                 fields[key] = [{"name": label, "id": 1} for label in form[key]]
         return bundle_id, fields
 
+    def _saved_categories(self, form):
+        """Keep the requested names that match one of the fleet's categories.
+
+        Like Fleet: case and variation selectors don't matter, the old plain
+        names match the emoji ones, and anything else is dropped silently.
+        """
+
+        def key(name):
+            return name.replace("\ufe0f", "").casefold()
+
+        saved = []
+        for name in form.get("categories", []):
+            for stored in self.categories:
+                if key(stored) in (key(name), key(LEGACY.get(name, name))):
+                    if stored not in saved:
+                        saved.append(stored)
+                    break
+        return saved
+
+    def _response(self, key, package):
+        body = dict(package)
+        if not self.categories_in_response:
+            body.pop("categories", None)
+        return _Response({key: body})
+
     def _upload(self, req):
-        bundle_id, fields = self._file_fields(self._form(req))
+        form = self._form(req)
+        bundle_id, fields = self._file_fields(form)
+        fields["categories"] = self._saved_categories(form)
         existing = [
             t for t in self.titles.values() if t["bundle_identifier"] == bundle_id
         ]
@@ -256,7 +301,7 @@ class FakeFleet:
                 "installer available for the Workstations fleet.",
             )
         _, package = self.add_package(fields.pop("version"), bundle_id, **fields)
-        return _Response({"software_package": package})
+        return self._response("software_package", package)
 
     def _edit(self, req, title):
         form = self._form(req)
@@ -279,7 +324,9 @@ class FakeFleet:
             package.update(fields)
         if "display_name" in form:
             title["display_name"] = form["display_name"][0]
-        return _Response({"software_installer": package})
+        if "categories" in form:
+            package["categories"] = self._saved_categories(form)
+        return self._response("software_installer", package)
 
     def _policy(self, req, method, path):
         if method == "GET":
@@ -580,6 +627,115 @@ class TestPackageReplacement(unittest.TestCase):
         self.assertEqual(fleet.versions(), ["1.0"])
         self.assertIn("Failed to replace the existing installer", output)
         self.assertNotIn("fleet_importer_summary_result", fi.env)
+
+
+class TestDroppedCategories(unittest.TestCase):
+    """Fleet silently drops categories it has no match for in the fleet."""
+
+    CATEGORY_SUMMARY = "fleet_importer_category_warning_summary_result"
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _import(self, fleet, version, categories, **env):
+        return TestPackageReplacement._import(
+            self, fleet, version, categories=categories, automatic_update=False, **env
+        )
+
+    def _warning(self, fi):
+        warning = fi.env.get(self.CATEGORY_SUMMARY)
+        return warning["data"] if warning else None
+
+    def test_known_categories_do_not_warn(self):
+        fleet = FakeFleet()
+        fi, _ = self._import(fleet, "1.0", ["Productivity", "🛠️ Utilities"])
+        self.assertIsNone(self._warning(fi))
+
+    def test_dropped_category_is_in_the_run_summary(self):
+        fleet = FakeFleet()
+        fleet.categories.remove("🛠️ Utilities")
+        fi, messages = self._import(fleet, "1.0", ["Productivity", "Utilities"])
+        title_id = fi.env["fleet_title_id"]
+        self.assertEqual(
+            self._warning(fi),
+            {
+                "name": "App",
+                "title_id": str(title_id),
+                "missing": "Utilities",
+                "saved": "🖥️ Productivity",
+            },
+        )
+        self.assertIn("didn't save", messages)
+
+    def test_replacing_a_package_also_checks(self):
+        fleet = FakeFleet()
+        self._import(fleet, "1.0", ["Productivity"])
+        fi, _ = self._import(fleet, "2.0", ["Productivity", "Internal tools"])
+        self.assertEqual(fleet.versions(), ["2.0"])
+        self.assertEqual(self._warning(fi)["missing"], "Internal tools")
+
+    def test_replacing_before_fleet_4_90_also_checks(self):
+        fleet = FakeFleet(multi_package=False)
+        self._import(fleet, "1.0", ["Productivity"])
+        fi, _ = self._import(fleet, "2.0", ["Productivity", "Internal tools"])
+        self.assertEqual(fleet.versions(), ["2.0"])
+        self.assertEqual(self._warning(fi)["missing"], "Internal tools")
+
+    def test_fleet_4_74_has_fewer_built_in_categories(self):
+        fleet = FakeFleet(multi_package=False)
+        fleet.categories = list(PLAIN_CATEGORIES)
+        fi, _ = self._import(fleet, "1.0", ["Productivity", "Security"])
+        self.assertEqual(self._warning(fi)["missing"], "Security")
+        self.assertEqual(self._warning(fi)["saved"], "Productivity")
+
+    def test_case_and_variation_selectors_do_not_matter(self):
+        fleet = FakeFleet()
+        # "🖥 productivity" has no variation selector (U+FE0F) and is lower case.
+        fi, _ = self._import(fleet, "1.0", ["\U0001f5a5 productivity", "BROWSERS"])
+        self.assertEqual(
+            fleet.titles[fi.env["fleet_title_id"]]["packages"][0]["categories"],
+            ["🖥️ Productivity"],
+        )
+        # BROWSERS isn't an old name Fleet maps (that's exact), so it's dropped.
+        self.assertEqual(self._warning(fi)["missing"], "BROWSERS")
+
+    def test_every_category_dropped(self):
+        fleet = FakeFleet()
+        fi, _ = self._import(fleet, "1.0", ["Internal tools"])
+        self.assertEqual(self._warning(fi)["saved"], "none")
+
+    def test_no_categories_requested(self):
+        fleet = FakeFleet()
+        fi, _ = self._import(fleet, "1.0", [])
+        self.assertIsNone(self._warning(fi))
+
+    def test_no_warning_when_fleet_does_not_say(self):
+        fleet = FakeFleet()
+        fleet.categories_in_response = False
+        for version in ("1.0", "2.0"):
+            fi, _ = self._import(fleet, version, ["Internal tools"])
+            self.assertIsNone(self._warning(fi))
+
+    def test_warning_clears_once_fixed(self):
+        fleet = FakeFleet()
+        fi, _ = self._import(fleet, "1.0", ["Internal tools"])
+        self.assertIsNotNone(self._warning(fi))
+        fleet.categories.append("Internal tools")
+        fi, _ = self._import(
+            fleet, "2.0", ["Internal tools"], **{self.CATEGORY_SUMMARY: {"stale": 1}}
+        )
+        self.assertIsNone(self._warning(fi))
+
+    def test_summary_is_usable_by_autopkg(self):
+        fleet = FakeFleet()
+        fi, _ = self._import(fleet, "1.0", ["Internal tools"])
+        warning = fi.env[self.CATEGORY_SUMMARY]
+        self.assertIn(self.CATEGORY_SUMMARY, fi.output_variables)
+        self.assertEqual(set(warning["report_fields"]), set(warning["data"]))
+        for value in warning["data"].values():
+            self.assertIsInstance(value, str)
 
 
 if __name__ == "__main__":

@@ -28,6 +28,14 @@ FleetImporter doesn't remove `setup_experience: true` from entries it already wr
 
 This release also fixes a GitOps crash when the fleet YAML has no `software:` section, or an empty one.
 
+### Warning when Fleet doesn't save a category (direct mode)
+
+Fleet skips a category it can't match to one in the fleet, without an error. That happens if someone renamed or deleted the category in Fleet, or if the name is one of the newer built-in categories (Security, Utilities, Support) on an older Fleet server such as 4.74, which doesn't have them. The package then just doesn't show up under that category in Fleet Desktop.
+
+FleetImporter now checks which categories Fleet saved. If any were dropped, AutoPkg's run summary lists them under "The following software titles have categories Fleet didn't save". To fix it, add the category in Fleet or change the name in your override.
+
+Plain names such as `Productivity` still match Fleet's built-in emoji categories, such as `🖥️ Productivity`. In GitOps mode, Fleet only checks categories when it applies the repo, so FleetImporter can't check them.
+
 ### `FLEET_TEAM_ID` is now `FLEET_ID`
 
 Fleet 5 calls teams "fleets", so two settings have new names:
