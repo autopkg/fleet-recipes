@@ -213,7 +213,7 @@ FleetImporter supports two ways to authenticate against the GitOps repository fo
    # GitHub Enterprise:
    curl -s https://<host>/api/v3/users/<slug>%5Bbot%5D | jq '.id'
    ```
-   Both are required so commits made by the App link back to the bot's profile in the GitHub UI (the noreply email format is `<user_id>+<login>@users.noreply.github.com`).
+   Both are required so commits made by the App link back to the bot's profile in the GitHub UI (the noreply email format is `<user_id>+<login>@users.noreply.github.com`, or `users.noreply.<hostname>` on GitHub Enterprise Server).
 6. **Configure AutoPkg** with the five values shown in Option A above.
 7. **Map the values in each recipe override.** The stock recipes pass only `github_token` to FleetImporter, so `defaults write` alone doesn't reach the processor. Add these keys to the `Input` of each override that should use App auth:
    ```yaml
@@ -226,7 +226,7 @@ FleetImporter supports two ways to authenticate against the GitOps repository fo
    ```
    If a preference isn't set, AutoPkg leaves the `%...%` placeholder as is, and FleetImporter treats it as unset. An override with these keys therefore still uses the PAT on a host that has no App preferences.
 
-Requirements: `openssl` must be on `PATH` (default on macOS) — FleetImporter shells out to it to sign the JWT used to mint installation tokens.
+Requirements: `openssl` must be on `PATH` (default on macOS) — FleetImporter shells out to it to sign the JWT used to mint installation tokens. Git 2.31 or later is required: FleetImporter turns off git credential helpers such as `osxkeychain` for its own git commands, so a saved login or an expired token from an earlier run can't replace the current token.
 
 GitHub Enterprise Server is supported. The API base is derived from `FLEET_GITOPS_REPO_URL`: `https://api.github.com` for github.com repos, and `https://<host>/api/v3` for any other host (e.g. `https://github.example.com/org/fleet-gitops.git`). Installation tokens are minted against that host, so no extra configuration is needed.
 

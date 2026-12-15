@@ -223,6 +223,47 @@ class TestGitAskpass(unittest.TestCase):
         finally:
             os.unlink(script)
 
+    def test_stored_credentials_cannot_replace_the_run_token(self):
+        # A credential helper holding an expired token (or a person's saved
+        # login) must not be used: git asks helpers before askpass.
+        # `git credential fill` is the lookup git runs before HTTPS auth.
+        with tempfile.TemporaryDirectory() as home:
+            store = Path(home) / "credentials"
+            store.write_text("https://stale-user:ghs_expired_token@github.com\n")
+            (Path(home) / ".gitconfig").write_text(
+                f"[credential]\n\thelper = store --file {store}\n"
+            )
+            with mock.patch.dict(os.environ, {"HOME": home}):
+                fi = FleetImporter.FleetImporter()
+                script, env = fi._make_git_auth_env("ghs_current_token")
+            try:
+                query = "protocol=https\nhost=github.com\n\n"
+
+                def fill(git_env):
+                    return subprocess.run(
+                        ["git", "credential", "fill"],
+                        input=query,
+                        env=git_env,
+                        capture_output=True,
+                        text=True,
+                        check=True,
+                    ).stdout
+
+                # Sanity check: without the override, git uses the stale entry.
+                no_override = {
+                    k: v for k, v in env.items() if not k.startswith("GIT_CONFIG_")
+                }
+                self.assertIn("password=ghs_expired_token", fill(no_override))
+
+                filled = fill(env)
+                self.assertIn("username=x-access-token", filled)
+                self.assertIn("password=ghs_current_token", filled)
+                self.assertNotIn("ghs_expired_token", filled)
+            finally:
+                os.unlink(script)
+            # The run token is not written back to the helper's store.
+            self.assertNotIn("ghs_current_token", store.read_text())
+
     def test_clone_removes_temp_dir_if_auth_setup_fails(self):
         fi = FleetImporter.FleetImporter()
         temp_dir = tempfile.mkdtemp(prefix="fi-test-clone-")
@@ -362,6 +403,14 @@ class TestAuthSelection(unittest.TestCase):
         with self.assertRaisesRegex(FleetImporter.ProcessorError, "EITHER"):
             self.fi._run_gitops_workflow()
 
+    def test_unsubstituted_pat_placeholder_counts_as_missing(self):
+        self.fi.env.update(
+            github_app_id="1001", github_token="%FLEET_GITOPS_GITHUB_TOKEN%"
+        )
+        with self.assertRaisesRegex(FleetImporter.ProcessorError, "EITHER"):
+            self.fi._run_gitops_workflow()
+        self.assertEqual(self.clone_tokens, [])
+
     def test_app_auth_requires_bot_slug_and_numeric_user_id(self):
         env = self.app_env()
         del env["github_app_bot_slug"]
@@ -405,6 +454,23 @@ def _git(repo, *args):
 
 class TestBotCommitIdentity(unittest.TestCase):
     def test_commit_is_attributed_to_the_app_bot(self):
+        self.assertEqual(
+            self.commit_identity(None),
+            self.bot_identity("users.noreply.github.com"),
+        )
+
+    def test_ghes_commit_uses_the_instance_noreply_domain(self):
+        self.assertEqual(
+            self.commit_identity("github.example.com"),
+            self.bot_identity("users.noreply.github.example.com"),
+        )
+
+    @staticmethod
+    def bot_identity(noreply_domain):
+        bot = f"{BOT_SLUG}[bot] <{BOT_USER_ID}+{BOT_SLUG}[bot]@{noreply_domain}>"
+        return f"{bot}|{bot}"
+
+    def commit_identity(self, github_host):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
             remote = root / "remote.git"
@@ -436,18 +502,17 @@ class TestBotCommitIdentity(unittest.TestCase):
                 team,
                 github_token="ghs_example_minted",
                 using_github_app=True,
+                github_host=github_host,
                 bot_slug=BOT_SLUG,
                 bot_user_id=BOT_USER_ID,
             )
-            ident = _git(
+            return _git(
                 remote,
                 "log",
                 "-1",
                 "--format=%an <%ae>|%cn <%ce>",
                 "autopkg/testapp-2.0",
             ).stdout.strip()
-            bot = f"{BOT_SLUG}[bot] <{BOT_USER_ID}+{BOT_SLUG}[bot]@users.noreply.github.com>"
-            self.assertEqual(ident, f"{bot}|{bot}")
 
 
 if __name__ == "__main__":
