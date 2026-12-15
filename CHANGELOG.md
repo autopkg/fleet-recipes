@@ -28,6 +28,12 @@ FleetImporter doesn't remove `setup_experience: true` from entries it already wr
 
 This release also fixes a GitOps crash when the fleet YAML has no `software:` section, or an empty one.
 
+### New `labels_include_all` setting
+
+`labels_include_all` makes a package available only on Macs that have every listed label. It needs Fleet 4.84 or later. In direct mode, FleetImporter stops with an error on older servers, which would otherwise ignore the setting and offer the package to every Mac. Fleet allows only one kind of label list per package, so set only one of `labels_include_any`, `labels_exclude_any` and `labels_include_all`.
+
+In GitOps mode, when an override switches from one kind of label list to another, FleetImporter now removes the old one from the fleet YAML. Before, both stayed, and Fleet rejected the entry. Labels you set by hand in the fleet YAML still stay when the recipe sets none.
+
 ### Warning when Fleet doesn't save a category (direct mode)
 
 Fleet skips a category it can't match to one in the fleet, without an error. That happens if someone renamed or deleted the category in Fleet, or if the name is one of the newer built-in categories (Security, Utilities, Support) on an older Fleet server such as 4.74, which doesn't have them. The package then just doesn't show up under that category in Fleet Desktop.

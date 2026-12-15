@@ -42,6 +42,10 @@ DEFAULT_PLATFORM = "darwin"
 
 # Fleet version constants
 FLEET_MINIMUM_VERSION = "4.74.0"
+# Fleet 4.84 added labels_include_all for packages. Older servers would ignore
+# it and make the package available to every host.
+FLEET_LABELS_INCLUDE_ALL_VERSION = (4, 84)
+LABEL_KEYS = ("labels_include_any", "labels_exclude_any", "labels_include_all")
 # Version assumed for 0.0.0-SNAPSHOT builds. Snapshots are built from Fleet's
 # main branch, which is Fleet 5, so they need the Fleet 5 API routes.
 FLEET_SNAPSHOT_VERSION = "5.0.0"
@@ -247,6 +251,11 @@ class FleetImporter(Processor):
             "required": False,
             "default": [],
             "description": "List of label names - software is excluded from hosts with ANY of these labels.",
+        },
+        "labels_include_all": {
+            "required": False,
+            "default": [],
+            "description": "List of label names - software is available on hosts with ALL of these labels. Fleet 4.84+. Use only one of labels_include_any, labels_exclude_any or labels_include_all.",
         },
         "install_script": {
             "required": False,
@@ -1058,6 +1067,7 @@ class FleetImporter(Processor):
             )
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
+        labels_include_all = list(self.env.get("labels_include_all", []))
         categories = list(self.env.get("categories", []))
 
         # Display name: optional custom display name for Fleet UI
@@ -1082,11 +1092,10 @@ class FleetImporter(Processor):
             self.env.get("post_install_script", "")
         )
 
-        # Validate label targeting - only one of include/exclude allowed
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified, not both."
-            )
+        # Validate label targeting - Fleet allows only one kind
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         # Validate categories - required when self_service is enabled
         if self_service and not categories:
@@ -1107,6 +1116,13 @@ class FleetImporter(Processor):
                 f"Please upgrade your Fleet server to a supported version."
             )
         self._fleet_major = self._parse_fleet_major(fleet_version)
+        if labels_include_all and not self._supports_labels_include_all(fleet_version):
+            raise ProcessorError(
+                f"labels_include_all needs Fleet 4.84 or later, and this server "
+                f"runs {fleet_version}. Older Fleet ignores it, which would make "
+                "the package available to every host. Upgrade Fleet or use "
+                "labels_include_any."
+            )
 
         # Check if package already exists in Fleet
         self.output(
@@ -1200,6 +1216,7 @@ class FleetImporter(Processor):
             pkg_path,
             labels_include_any,
             labels_exclude_any,
+            labels_include_all=labels_include_all,
         )
         if replaceable:
             self.output(
@@ -1224,6 +1241,7 @@ class FleetImporter(Processor):
                 categories,
                 display_name,
                 replaceable["installer_id"],
+                labels_include_all=labels_include_all,
             )
             if not software_package:
                 self.output(
@@ -1265,6 +1283,7 @@ class FleetImporter(Processor):
                 post_install_script,
                 categories,
                 display_name,
+                labels_include_all=labels_include_all,
             )
             if software_package is None:
                 return
@@ -1427,6 +1446,7 @@ class FleetImporter(Processor):
         post_install_script: str,
         categories: list[str],
         display_name: str,
+        labels_include_all: list[str] | None = None,
     ) -> dict | None:
         """Upload a package, replacing the title's installer if Fleet returns 409.
 
@@ -1452,6 +1472,7 @@ class FleetImporter(Processor):
             post_install_script,
             categories,
             display_name,
+            labels_include_all=labels_include_all,
         )
 
         if not upload_info:
@@ -1508,6 +1529,7 @@ class FleetImporter(Processor):
                 post_install_script,
                 categories,
                 display_name,
+                labels_include_all=labels_include_all,
             )
             if not software_package:
                 self.output(
@@ -1600,6 +1622,7 @@ class FleetImporter(Processor):
         setup_experience = bool(self.env.get("setup_experience", False))
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
+        labels_include_all = list(self.env.get("labels_include_all", []))
         categories = list(self.env.get("categories", []))
 
         # Display name: optional custom display name for Fleet UI
@@ -1626,11 +1649,10 @@ class FleetImporter(Processor):
 
         icon_path_str = self.env.get("icon", "").strip()
 
-        # Validate label targeting - only one of include/exclude allowed
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified, not both."
-            )
+        # Validate label targeting - Fleet allows only one kind
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         # Validate categories - required when self_service is enabled
         if self_service and not categories:
@@ -1824,6 +1846,7 @@ class FleetImporter(Processor):
                 labels_include_any,
                 labels_exclude_any,
                 categories,
+                labels_include_all=labels_include_all,
             )
 
             # Create the install policy if automatic_install is on. Fleet's
@@ -3232,6 +3255,7 @@ class FleetImporter(Processor):
         labels_include_any: list,
         labels_exclude_any: list,
         categories: list,
+        labels_include_all: list | None = None,
     ):
         """Update fleet YAML file to include software package reference.
 
@@ -3246,6 +3270,7 @@ class FleetImporter(Processor):
                 an older FleetImporter.
             labels_include_any: Include labels
             labels_exclude_any: Exclude labels
+            labels_include_all: Labels a host must all have
             categories: List of category names for grouping software
 
         Raises:
@@ -3284,8 +3309,16 @@ class FleetImporter(Processor):
             new_entry["labels_include_any"] = labels_include_any
         if labels_exclude_any:
             new_entry["labels_exclude_any"] = labels_exclude_any
+        if labels_include_all:
+            new_entry["labels_include_all"] = labels_include_all
 
         if existing_entry:
+            # Fleet allows only one kind of label list. When the recipe sets
+            # one, drop the others so a switch doesn't leave two behind.
+            if any(key in new_entry for key in LABEL_KEYS):
+                for key in LABEL_KEYS:
+                    if key not in new_entry:
+                        existing_entry.pop(key, None)
             # Update existing entry
             self.output(f"Updating existing fleet entry for {software_title}")
             existing_entry.update(new_entry)
@@ -3895,14 +3928,14 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         post_install_script: str,
         categories: list[str],
         display_name: str = "",
+        labels_include_all: list[str] | None = None,
     ) -> dict:
         url = f"{base_url}/api/v1/fleet/software/package"
         self.output(f"Uploading file to Fleet: {pkg_path}")
-        # API rules: only one of include/exclude
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified."
-            )
+        labels_include_all = labels_include_all or []
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         boundary = "----FleetUploadBoundary" + hashlib.sha1(os.urandom(16)).hexdigest()
         body = io.BytesIO()
@@ -3944,6 +3977,8 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             write_field("labels_include_any", label)
         for label in labels_exclude_any:
             write_field("labels_exclude_any", label)
+        for label in labels_include_all:
+            write_field("labels_include_all", label)
         for category in categories:
             write_field("categories", category)
 
@@ -4099,6 +4134,30 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         return None
 
     @staticmethod
+    def _check_label_scope(labels_include_any, labels_exclude_any, labels_include_all):
+        """Fleet scopes a package with only one kind of label list."""
+        if (
+            sum(
+                bool(x)
+                for x in (labels_include_any, labels_exclude_any, labels_include_all)
+            )
+            > 1
+        ):
+            raise ProcessorError(
+                "Only one of labels_include_any, labels_exclude_any or "
+                "labels_include_all may be specified."
+            )
+
+    @staticmethod
+    def _supports_labels_include_all(fleet_version: str) -> bool:
+        """Whether this Fleet version accepts labels_include_all for packages."""
+        try:
+            major, minor = (int(x) for x in fleet_version.split("-")[0].split(".")[:2])
+        except ValueError:
+            return False
+        return (major, minor) >= FLEET_LABELS_INCLUDE_ALL_VERSION
+
+    @staticmethod
     def _package_labels(package: dict) -> tuple[set, set, set]:
         """Return a package's include-any, exclude-any and include-all labels."""
         include_any, exclude_any, include_all = (
@@ -4242,6 +4301,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         pkg_path: Path,
         labels_include_any: list[str],
         labels_exclude_any: list[str],
+        labels_include_all: list[str] | None = None,
     ) -> dict | None:
         """Find the package a new version supersedes on Fleet 4.90+.
 
@@ -4273,7 +4333,11 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         if not packages:
             return None
 
-        recipe_labels = (set(labels_include_any), set(labels_exclude_any), set())
+        recipe_labels = (
+            set(labels_include_any),
+            set(labels_exclude_any),
+            set(labels_include_all or []),
+        )
         matches = [p for p in packages if self._package_labels(p) == recipe_labels]
         if not matches:
             self.output(
@@ -4360,6 +4424,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         categories: list[str],
         display_name: str = "",
         installer_id: int | None = None,
+        labels_include_all: list[str] | None = None,
     ) -> dict | None:
         """Replace/version the installer of an existing software title.
 
@@ -4376,10 +4441,10 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         url = f"{base_url}/api/v1/fleet/software/titles/{title_id}/package"
         self.output(f"Uploading replacement package to Fleet: {pkg_path}")
 
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified."
-            )
+        labels_include_all = labels_include_all or []
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         boundary = (
             "----FleetReplaceInstallerBoundary"
@@ -4424,6 +4489,8 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             write_field("labels_include_any", label)
         for label in labels_exclude_any:
             write_field("labels_exclude_any", label)
+        for label in labels_include_all:
+            write_field("labels_include_all", label)
         for category in categories:
             write_field("categories", category)
 

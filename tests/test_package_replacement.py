@@ -117,6 +117,8 @@ class FakeFleet:
         self.categories = list(EMOJI_CATEGORIES)
         # Fleet's upload and edit responses list the categories it saved.
         self.categories_in_response = True
+        # Report this version instead of the one the mode implies.
+        self.version = None
 
     def new_id(self):
         self._next_id += 1
@@ -161,6 +163,8 @@ class FakeFleet:
         path = url.path.removeprefix("/api/v1/fleet")
         method = req.get_method()
         self.requests.append((method, path))
+        if path == "/version" and self.version:
+            return _Response({"version": self.version})
         if path == "/version":
             version = "4.96.0" if self.multi_package else "4.89.3"
             return _Response({"version": "5.0.0" if self.fleet5 else version})
@@ -256,7 +260,7 @@ class FakeFleet:
             "version": version,
             "hash_sha256": hashlib.sha256(content).hexdigest(),
         }
-        for key in ("labels_include_any", "labels_exclude_any"):
+        for key in ("labels_include_any", "labels_exclude_any", "labels_include_all"):
             if key in form:
                 fields[key] = [{"name": label, "id": 1} for label in form[key]]
         return bundle_id, fields
@@ -736,6 +740,103 @@ class TestDroppedCategories(unittest.TestCase):
         self.assertEqual(set(warning["report_fields"]), set(warning["data"]))
         for value in warning["data"].values():
             self.assertIsInstance(value, str)
+
+
+class TestLabelsIncludeAll(unittest.TestCase):
+    """labels_include_all: available on hosts with every one of these labels."""
+
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.tmp = Path(tmp.name)
+
+    def _import(self, fleet, version, **env):
+        return TestPackageReplacement._import(self, fleet, version, **env)
+
+    @staticmethod
+    def _labels(package):
+        return FleetImporter.FleetImporter._package_labels(package)
+
+    def test_new_package_is_scoped_to_all_labels(self):
+        fleet = FakeFleet()
+        self._import(fleet, "1.0", labels_include_all=["Engineering", "Apple silicon"])
+        ((title_id, title),) = fleet.titles.items()
+        (package,) = title["packages"]
+        self.assertEqual(
+            self._labels(package), (set(), set(), {"Engineering", "Apple silicon"})
+        )
+
+    def test_new_version_replaces_the_package_with_the_same_labels(self):
+        fleet = FakeFleet()
+        labels = ["Engineering", "Apple silicon"]
+        self._import(fleet, "1.0", labels_include_all=["Engineering"])
+        self._import(fleet, "1.0", labels_include_all=labels)
+        fi, _ = self._import(fleet, "2.0", labels_include_all=labels)
+        (title,) = fleet.titles.values()
+        by_labels = {
+            frozenset(self._labels(p)[2]): p["version"] for p in title["packages"]
+        }
+        # The variant scoped to Engineering alone is left alone.
+        self.assertEqual(
+            by_labels,
+            {frozenset({"Engineering"}): "1.0", frozenset(labels): "2.0"},
+        )
+        self.assertEqual(fleet.policy_version(), "2.0")
+
+    def test_replacement_keeps_the_labels(self):
+        """The edit request has to send them too, or Fleet would drop them."""
+        fleet = FakeFleet()
+        self._import(fleet, "1.0", labels_include_all=["Engineering"])
+        self._import(fleet, "2.0", labels_include_all=["Engineering"])
+        (title,) = fleet.titles.values()
+        (package,) = title["packages"]
+        self.assertEqual(package["version"], "2.0")
+        self.assertEqual(self._labels(package)[2], {"Engineering"})
+        self.assertIn(
+            ("PATCH", f"/software/titles/{title['id']}/package"), fleet.requests
+        )
+
+    def test_fleet_5(self):
+        fleet = FakeFleet(fleet5=True)
+        self._import(fleet, "1.0", labels_include_all=["Engineering"])
+        self._import(fleet, "2.0", labels_include_all=["Engineering"])
+        self.assertEqual(fleet.versions(), ["2.0"])
+
+    def test_before_fleet_4_84_it_stops_before_uploading(self):
+        for version in ("4.74.0", "4.83.2"):
+            with self.subTest(version=version):
+                fleet = FakeFleet(multi_package=False)
+                fleet.version = version
+                with self.assertRaises(FleetImporter.ProcessorError) as raised:
+                    self._import(fleet, "1.0", labels_include_all=["Engineering"])
+                self.assertIn("Fleet 4.84", str(raised.exception))
+                self.assertEqual(fleet.titles, {})
+
+    def test_fleet_4_84_is_enough(self):
+        fleet = FakeFleet(multi_package=False)
+        fleet.version = "4.84.0"
+        self._import(fleet, "1.0", labels_include_all=["Engineering"])
+        self.assertEqual(fleet.versions(), ["1.0"])
+
+    def test_older_fleet_is_fine_without_it(self):
+        fleet = FakeFleet(multi_package=False)
+        fleet.version = "4.74.0"
+        self._import(fleet, "1.0", labels_include_any=["Engineering"])
+        self.assertEqual(fleet.versions(), ["1.0"])
+
+    def test_only_one_kind_of_label(self):
+        for other in ("labels_include_any", "labels_exclude_any"):
+            with self.subTest(other=other):
+                fleet = FakeFleet()
+                with self.assertRaises(FleetImporter.ProcessorError) as raised:
+                    self._import(
+                        fleet,
+                        "1.0",
+                        labels_include_all=["Engineering"],
+                        **{other: ["Beta"]},
+                    )
+                self.assertIn("Only one of", str(raised.exception))
+                self.assertEqual(fleet.requests, [])
 
 
 if __name__ == "__main__":

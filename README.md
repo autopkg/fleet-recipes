@@ -73,6 +73,7 @@ FleetImporter recipes support the following variables. Configuration can be set 
 | `categories` | Optional | Optional | `[]` | Categories for self-service (Browsers, Communication, Developer tools, Productivity) |
 | `labels_include_any` | Optional | Optional | `[]` | Only install on devices with these labels |
 | `labels_exclude_any` | Optional | Optional | `[]` | Exclude devices with these labels |
+| `labels_include_all` | Optional | Optional | `[]` | Only install on devices with all of these labels (Fleet 4.84+). Set only one of the three label settings |
 | `icon` | Optional | Optional | - | Path to PNG icon (square, 120-1024px, max 100KB). Auto-extracts from app bundle if not provided |
 | `install_script` | Optional | Optional | - | Custom installation script |
 | `uninstall_script` | Optional | Optional | - | Custom uninstall script |
@@ -389,7 +390,7 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 
 When a recipe produces a new version, FleetImporter replaces the existing package instead of adding another one. Fleet 4.90 and later allow several packages per software title, so on those versions FleetImporter:
 
-- Replaces the package that has the same `labels_include_any` / `labels_exclude_any` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
+- Replaces the package that has the same `labels_include_any` / `labels_exclude_any` / `labels_include_all` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
 - Adds a separate package if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
 - Replaces the first-added package if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so some titles may have leftovers.
 
