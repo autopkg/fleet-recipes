@@ -93,6 +93,10 @@ class FakeFleet:
         self.fleet5 = fleet5
         self.titles = {}
         self.policies = {}
+        # "All fleets" policies, as earlier FleetImporter versions made them.
+        self.global_policies = {}
+        self.global_policies_error = None
+        self.global_lookups = 0
         self.requests = []
         self._next_id = 100
 
@@ -158,6 +162,15 @@ class FakeFleet:
             if method == "PATCH":
                 return self._edit(req, title)
             return _Response({"software_title": self._render(title)})
+        global_route = path == "/global/policies" and not self.fleet5
+        if self.fleet5 and path == "/policies" and method == "GET":
+            # Fleet 5 lists "All fleets" policies when there's no fleet_id.
+            global_route = "fleet_id" not in query
+        if global_route:
+            self.global_lookups += 1
+            if self.global_policies_error:
+                self._error(req, self.global_policies_error, "forbidden")
+            return _Response({"policies": list(self.global_policies.values())})
         policies = r"/policies(/\d+)?" if self.fleet5 else r"/teams/\d+/policies(/\d+)?"
         if re.fullmatch(policies, path):
             return self._policy(req, method, path)
@@ -364,6 +377,63 @@ class TestPackageReplacement(unittest.TestCase):
             fi.env["fleet_importer_warning_summary_result"]["data"]["packages"],
         )
         self.assertNotIn("Failed", output)
+
+    def _add_global_policy(self, fleet, name=None):
+        importer = FleetImporter.FleetImporter()
+        importer.env = {}
+        policy = {
+            "id": fleet.new_id(),
+            "name": name or importer._format_policy_name("App"),
+        }
+        fleet.global_policies[policy["id"]] = policy
+        return policy
+
+    def test_old_global_policy_is_in_the_run_summary_until_deleted(self):
+        for fleet5, multi_package in ((False, False), (False, True), (True, True)):
+            with self.subTest(fleet5=fleet5, multi_package=multi_package):
+                fleet = FakeFleet(multi_package, fleet5=fleet5)
+                old = self._add_global_policy(fleet)
+                self._add_global_policy(fleet, name="someone-elses-policy")
+                # New version, then a rerun with nothing new.
+                for version in ("1.0", "1.0"):
+                    fi, output = self._import(fleet, version, team_id="0")
+                    warning = fi.env["fleet_importer_policy_warning_summary_result"]
+                    self.assertEqual(warning["data"]["policy_id"], str(old["id"]))
+                    self.assertEqual(warning["data"]["policy"], old["name"])
+                    self.assertEqual(
+                        set(warning["report_fields"]), set(warning["data"])
+                    )
+                    for value in warning["data"].values():
+                        self.assertIsInstance(value, str)
+                    self.assertIn(f"Old global policy {old['name']}", output)
+                # The new policy goes in Unassigned, not the global one.
+                self.assertEqual(fleet.policy_version(), "1.0")
+                self.assertEqual(len(fleet.global_policies), 2)
+
+                del fleet.global_policies[old["id"]]
+                fi, _ = self._import(fleet, "1.0", team_id="0")
+                self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
+
+    def test_global_policies_only_checked_for_fleet_0(self):
+        for fleet5 in (False, True):
+            with self.subTest(fleet5=fleet5):
+                fleet = FakeFleet(fleet5=fleet5)
+                self._add_global_policy(fleet)
+                fi, _ = self._import(fleet, "1.0")
+                self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
+                self.assertEqual(fleet.global_lookups, 0)
+                fi, _ = self._import(fleet, "2.0", team_id="0", automatic_update=False)
+                self.assertEqual(fleet.global_lookups, 0)
+
+    def test_failed_global_policy_check_does_not_stop_the_run(self):
+        fleet = FakeFleet()
+        self._add_global_policy(fleet)
+        fleet.global_policies_error = 403
+        fi, output = self._import(fleet, "1.0", team_id="0")
+        self.assertIn("Could not check for an old global policy", output)
+        self.assertNotIn("fleet_importer_policy_warning_summary_result", fi.env)
+        self.assertEqual(fleet.policy_version(), "1.0")
+        self.assertIn("fleet_importer_summary_result", fi.env)
 
     def test_first_import_creates_package(self):
         fleet = FakeFleet()

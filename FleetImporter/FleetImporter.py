@@ -284,6 +284,9 @@ class FleetImporter(Processor):
         "fleet_importer_summary_result": {
             "description": "Summary of the FleetImporter run. This variable is ingested by AutoPkg's own `summary_results`, and outputted into the PLIST report created when running AutoPkg with `--report-plist`. Note that this variable will only be set when a package is uploaded to Fleet (direct mode) or a pull request is created (GitOps mode)."
         },
+        "fleet_importer_policy_warning_summary_result": {
+            "description": "Old global auto-update policies to delete in Fleet, shown in AutoPkg's run summary and report plist. Only set when one is found (direct mode, FLEET_TEAM_ID 0 with automatic_update)."
+        },
         "fleet_importer_warning_summary_result": {
             "description": "Software titles with packages that need attention in Fleet, shown in AutoPkg's run summary and report plist. Only set when there's something to do (direct mode, Fleet 4.90+)."
         },
@@ -468,6 +471,67 @@ class FleetImporter(Processor):
 
         return None
 
+    def _warn_about_global_policy(
+        self, fleet_api_base: str, fleet_token: str, policy_name: str
+    ):
+        """Warn if an old global policy has this auto-update policy's name.
+
+        Before Fleet 5 support, FLEET_TEAM_ID 0 created the auto-update policy as
+        a global ("All fleets") policy, which never installed anything. It now
+        goes in Unassigned, and the old global policy is left behind, reporting
+        hosts as failing. Warn on every run until it's deleted, and set
+        fleet_importer_policy_warning_summary_result for AutoPkg's run summary.
+        FleetImporter never deletes it. A failed check doesn't stop the run.
+        """
+        api = f"{fleet_api_base}/api/v1/fleet"
+        # Fleet 5 lists global policies at /policies without a fleet_id.
+        url = f"{api}/policies" if self._fleet_major >= 5 else f"{api}/global/policies"
+        headers = {
+            "Authorization": f"Bearer {fleet_token}",
+            "Accept": "application/json",
+        }
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers),
+                timeout=FLEET_VERSION_TIMEOUT,
+                context=self._get_ssl_context(),
+            ) as resp:
+                policies = json.loads(resp.read().decode()).get("policies") or []
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            json.JSONDecodeError,
+            AttributeError,
+            TimeoutError,
+            socket.timeout,
+        ) as e:
+            self.output(
+                f"Could not check for an old global policy named {policy_name}: "
+                f"{str(e) or type(e).__name__}"
+            )
+            return
+
+        old = next((p for p in policies if p.get("name") == policy_name), None)
+        if not old:
+            return
+        action = (
+            "Delete this global policy in Fleet. It never installed updates, and "
+            "the policy in Unassigned replaces it"
+        )
+        self.output(
+            f"Warning: Old global policy {policy_name} (ID {old.get('id')}): {action}."
+        )
+        # AutoPkg measures every value with len(), so they must all be strings.
+        self.env["fleet_importer_policy_warning_summary_result"] = {
+            "summary_text": "The following old global policies can be deleted in Fleet:",
+            "report_fields": ["policy", "policy_id", "action"],
+            "data": {
+                "policy": policy_name,
+                "policy_id": str(old.get("id")),
+                "action": action,
+            },
+        }
+
     def _create_or_update_policy_direct(
         self,
         fleet_api_base: str,
@@ -496,6 +560,8 @@ class FleetImporter(Processor):
         # Build policy name
         policy_name = self._format_policy_name(software_title)
         self.output(f"Auto-update policy name: {policy_name}")
+        if fleet_id == 0:
+            self._warn_about_global_policy(fleet_api_base, fleet_token, policy_name)
 
         # Build version detection query
         query_template = self.env.get("auto_update_policy_query", "").strip()
@@ -699,6 +765,7 @@ class FleetImporter(Processor):
         # clear any pre-existing summary results
         self.env.pop("fleet_importer_summary_result", None)
         self.env.pop("fleet_importer_warning_summary_result", None)
+        self.env.pop("fleet_importer_policy_warning_summary_result", None)
 
         if gitops_mode:
             self._run_gitops_workflow()

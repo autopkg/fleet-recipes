@@ -27,12 +27,12 @@ GitOps mode isn't affected.
 
 In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
 
-After updating, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing.
+After updating, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing. Until you delete it, AutoPkg's run summary names it each time the recipe runs.
 
 **Action needed** if you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
 
 1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
-2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template).
+2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies listed in the run summary (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template). FleetImporter never deletes them for you.
 
 Nothing changes if `FLEET_TEAM_ID` is any other fleet.
 
@@ -50,4 +50,4 @@ GitOps mode and servers older than Fleet 4.90 aren't affected.
 **Also changed**
 
 - Only a package with the same labels as the recipe is replaced. If you change a recipe's labels, the next version is added as a separate package, and the run summary reminds you to delete the old one.
-- New output variable: `fleet_importer_warning_summary_result`. AutoPkg includes it in the run summary and in `--report-plist` reports.
+- New output variables: `fleet_importer_warning_summary_result` for packages and `fleet_importer_policy_warning_summary_result` for old global policies. AutoPkg includes them in the run summary and in `--report-plist` reports. If your Slack or email reporting reads `fleet_importer_summary_result`, add these too.

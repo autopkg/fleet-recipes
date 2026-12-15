@@ -100,6 +100,7 @@ The FleetImporter processor additionally outputs variables, which can be used by
 | `git_branch` | No | Yes         | The name of the Git branch created for the above pull request.                                                                                                                                                      |
 | `fleet_importer_summary_result` | Yes | Yes         | An AutoPkg summary object that AutoPkg will put in the run summary. This displays in the CLI output of the AutoPkg run, and is additionally put in the file created when a recipe is run with `--report-plist` set. |
 | `fleet_importer_warning_summary_result` | Yes | No          | An AutoPkg summary object listing software titles with packages to review in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when there's something to do. |
+| `fleet_importer_policy_warning_summary_result` | Yes | No          | An AutoPkg summary object naming an old global auto-update policy to delete in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when one is found (`FLEET_TEAM_ID` = 0 with `automatic_update`). |
 
 ---
 
@@ -376,7 +377,7 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
 5. **Policy scope**:
-   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, see the [changelog](CHANGELOG.md)
+   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, AutoPkg's run summary names the old global policy until you delete it. See the [changelog](CHANGELOG.md)
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
