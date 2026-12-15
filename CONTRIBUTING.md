@@ -97,7 +97,7 @@ All recipes must include these arguments in the `Input` section:
   - `FLEET_GITOPS_SCRIPTS_DIR` must be set to `platforms/macos/scripts`
   - `FLEET_GITOPS_ICONS_DIR` must be set to `platforms/all/icons`
   - `FLEET_GITOPS_POLICIES_DIR` must be set to `platforms/macos/policies`
-  - `FLEET_GITOPS_TEAM_YAML_PATH` must be set to `fleets/workstations.yml`
+- Don't set `FLEET_ID` or `FLEET_GITOPS_FLEET_YAML_PATH` (or the old `FLEET_TEAM_ID` and `FLEET_GITOPS_TEAM_YAML_PATH`) in the Input or Process arguments. FleetImporter reads them from the user's AutoPkg preferences and overrides
 - Auto-update policy automation (optional feature):
   - `AUTO_UPDATE_ENABLED`: Set to `false` by default (users can override to enable)
   - `AUTO_UPDATE_POLICY_NAME`: Set to `autopkg-auto-update-%NAME%` template

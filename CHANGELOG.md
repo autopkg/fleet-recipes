@@ -11,6 +11,32 @@ autopkg update-trust-info YourRecipe.fleet
 
 ## Unreleased
 
+### `FLEET_TEAM_ID` is now `FLEET_ID`
+
+Fleet 5 calls teams "fleets", so two settings have new names:
+
+| Old name | New name |
+|---|---|
+| `FLEET_TEAM_ID` | `FLEET_ID` |
+| `FLEET_GITOPS_TEAM_YAML_PATH` | `FLEET_GITOPS_FLEET_YAML_PATH` |
+
+The old names still work. Until you rename them, AutoPkg's run summary lists them for each recipe. Recipes no longer set either value, so FleetImporter reads them straight from your AutoPkg preferences or overrides. `FLEET_GITOPS_FLEET_YAML_PATH` now works as a preference too; before, the recipes' default took priority.
+
+**Action needed** (whenever you're ready, but do both steps before your next AutoPkg run):
+
+1. Rename the preference:
+
+   ```bash
+   defaults write com.github.autopkg FLEET_ID "$(defaults read com.github.autopkg FLEET_TEAM_ID)"
+   defaults delete com.github.autopkg FLEET_TEAM_ID
+   ```
+
+2. In overrides that set `FLEET_TEAM_ID` or `FLEET_GITOPS_TEAM_YAML_PATH`, rename them. Overrides made with `autopkg make-override` include `FLEET_GITOPS_TEAM_YAML_PATH: fleets/workstations.yml`; delete that line unless you changed it.
+
+If the old and new names give different values, FleetImporter stops with an error instead of guessing which fleet to use. For example, if `FLEET_ID` is set in your preferences but an override still sets `FLEET_TEAM_ID` to pick a different fleet for one recipe, that recipe stops until you rename it in the override.
+
+If you write your own recipes with FleetImporter, the processor arguments `team_id` and `gitops_team_yaml_path` are now `fleet_id` and `gitops_fleet_yaml_path`. The old ones still work, with the same warning.
+
 ### Fleet 5 support (direct mode)
 
 FleetImporter now detects your Fleet server's version and uses the Fleet 5 API on Fleet 5, which renamed teams to fleets. Fleet 4.74 is still the minimum.
@@ -18,23 +44,23 @@ FleetImporter now detects your Fleet server's version and uses the Fleet 5 API o
 **Action needed**
 
 - **Update these recipes before you upgrade your server to Fleet 5.** Earlier FleetImporter versions don't work with Fleet 5 in direct mode.
-- Your settings don't change. Keep using `FLEET_TEAM_ID`, which now holds a fleet ID.
+- Your settings keep working. See the entry above for the new name of `FLEET_TEAM_ID`.
 - If the version check fails, FleetImporter assumes Fleet 4.74 and says so in its output. See [Troubleshooting](README.md#troubleshooting).
 
 GitOps mode isn't affected.
 
-### `FLEET_TEAM_ID` = 0 now targets the Unassigned fleet (direct mode)
+### `FLEET_ID` = 0 now targets the Unassigned fleet (direct mode)
 
-In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
+In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 (now `FLEET_ID`) created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
 
 After updating, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing. Until you delete it, AutoPkg's run summary names it each time the recipe runs.
 
-**Action needed** if you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
+**Action needed** if you used fleet ID 0 with `automatic_update` enabled:
 
 1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
 2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies listed in the run summary (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template). FleetImporter never deletes them for you.
 
-Nothing changes if `FLEET_TEAM_ID` is any other fleet.
+Nothing changes for any other fleet.
 
 ### New versions replace the old package again (direct mode, Fleet 4.90+)
 

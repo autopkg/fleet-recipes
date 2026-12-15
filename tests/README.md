@@ -24,7 +24,7 @@ Validates that all recipe files comply with the style guide requirements:
 - ✅ `FLEET_GITOPS_SCRIPTS_DIR` must be set to `platforms/macos/scripts`
 - ✅ `FLEET_GITOPS_ICONS_DIR` must be set to `platforms/all/icons`
 - ✅ `FLEET_GITOPS_POLICIES_DIR` must be set to `platforms/macos/policies`
-- ✅ `FLEET_GITOPS_TEAM_YAML_PATH` must be set to `fleets/workstations.yml`
+- ✅ Recipes don't set `FLEET_ID`, `FLEET_GITOPS_FLEET_YAML_PATH` or their old names (FleetImporter reads them from preferences and overrides)
 - ✅ Categories use only supported Fleet values: `Browsers`, `Communication`, `Developer tools`, `Productivity`
 - ✅ All Process arguments properly reference Input variables (`%VARIABLE%` format)
 
@@ -80,7 +80,6 @@ Found 20 recipe files to validate
    ✅ FLEET_GITOPS_SCRIPTS_DIR: 'platforms/macos/scripts'
    ✅ FLEET_GITOPS_ICONS_DIR: 'platforms/all/icons'
    ✅ FLEET_GITOPS_POLICIES_DIR: 'platforms/macos/policies'
-   ✅ FLEET_GITOPS_TEAM_YAML_PATH: 'fleets/workstations.yml'
    ✅ CATEGORIES: ['Developer tools'] (required with SELF_SERVICE)
    ✅ Label Targeting: None (valid)
    ✅ Process self_service: '%SELF_SERVICE%'
@@ -89,7 +88,6 @@ Found 20 recipe files to validate
    ✅ Process gitops_scripts_dir: '%FLEET_GITOPS_SCRIPTS_DIR%'
    ✅ Process gitops_icons_dir: '%FLEET_GITOPS_ICONS_DIR%'
    ✅ Process gitops_policies_dir: '%FLEET_GITOPS_POLICIES_DIR%'
-   ✅ Process gitops_team_yaml_path: '%FLEET_GITOPS_TEAM_YAML_PATH%'
    ✅ Validation complete
 
 [... more recipes ...]
@@ -127,7 +125,7 @@ Validated requirements:
    ✅ CATEGORIES required when SELF_SERVICE is true
    ✅ Only one of LABELS_INCLUDE_ANY/LABELS_EXCLUDE_ANY (mutually exclusive)
    ✅ FLEET_GITOPS_* directories match Fleet's repo layout
-   ✅ FLEET_GITOPS_TEAM_YAML_PATH set to 'fleets/workstations.yml'
+   ✅ Fleet ID and fleet YAML path left to preferences and overrides
    ✅ Categories use only supported values (when specified)
    ✅ All Process arguments reference Input variables correctly
 ```
@@ -208,7 +206,6 @@ All recipes (both combined and legacy) must include GitOps configuration paths
 - `FLEET_GITOPS_SCRIPTS_DIR: platforms/macos/scripts` in Input section
 - `FLEET_GITOPS_ICONS_DIR: platforms/all/icons` in Input section
 - `FLEET_GITOPS_POLICIES_DIR: platforms/macos/policies` in Input section
-- `FLEET_GITOPS_TEAM_YAML_PATH: fleets/workstations.yml` in Input section
 - All values referenced in Process arguments (for combined recipes)
 
 ### Test Fails with Invalid Categories

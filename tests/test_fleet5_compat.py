@@ -460,7 +460,7 @@ class TestFleetVersion(unittest.TestCase):
 
 
 class TestRequiredTeamIdInput(unittest.TestCase):
-    """team_id 0 is the Unassigned fleet, so it must pass the required check.
+    """fleet_id 0 is the Unassigned fleet, so it must pass the required check.
 
     The check used all([...]), which treated an int 0 (a recipe input or
     `defaults write ... FLEET_TEAM_ID -int 0`) as missing.
@@ -479,7 +479,7 @@ class TestRequiredTeamIdInput(unittest.TestCase):
                 "version": "1.0",
                 "fleet_api_base": BASE,
                 "fleet_api_token": "tok",
-                "team_id": team_id,
+                "fleet_id": team_id,
             }
             with mock.patch.object(
                 fi, "_get_fleet_version", side_effect=self._ReachedVersionCheck
