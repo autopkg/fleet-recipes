@@ -1108,19 +1108,21 @@ class FleetImporter(Processor):
         github_repo_base_branch = self._validate_autopkg_input(
             "github_repo_base_branch", "main"
         )
-        github_token = self.env.get("github_token")
 
         # Overrides opt in to App auth by mapping github_app_* to
         # %FLEET_GITOPS_GITHUB_APP_*% in Input. When the preference isn't set,
         # AutoPkg leaves the placeholder literal; treat that as unset so PAT
-        # users with the mapping in place aren't switched to App auth.
-        def _app_input(key):
+        # users with the mapping in place aren't switched to App auth. The
+        # same applies to an unset %FLEET_GITOPS_GITHUB_TOKEN%, so a missing
+        # token is reported up front instead of as a git login failure.
+        def _resolved_input(key):
             value = self.env.get(key)
             return None if _is_unresolved_autopkg_value(value) else value
 
-        github_app_id = _app_input("github_app_id")
-        github_app_installation_id = _app_input("github_app_installation_id")
-        github_app_private_key_path = _app_input("github_app_private_key_path")
+        github_token = _resolved_input("github_token")
+        github_app_id = _resolved_input("github_app_id")
+        github_app_installation_id = _resolved_input("github_app_installation_id")
+        github_app_private_key_path = _resolved_input("github_app_private_key_path")
         s3_retention_versions = int(self.env.get("s3_retention_versions", 0))
 
         have_app_creds = bool(
@@ -1168,13 +1170,14 @@ class FleetImporter(Processor):
         # token is itself a Bearer credential the rest of the workflow can use
         # interchangeably with a PAT for both git HTTPS and the REST API.
         using_github_app = False
+        github_host = None
         bot_slug = None
         bot_user_id = None
         if have_app_creds:
             # Validate the bot identity before minting so misconfiguration
             # fails fast, without a network call or a wasted token.
-            bot_slug = _app_input("github_app_bot_slug")
-            bot_user_id_env = _app_input("github_app_bot_user_id")
+            bot_slug = _resolved_input("github_app_bot_slug")
+            bot_user_id_env = _resolved_input("github_app_bot_user_id")
             if not bot_slug or not bot_user_id_env:
                 raise ProcessorError(
                     "GitHub App authentication requires github_app_bot_slug "
@@ -1191,7 +1194,7 @@ class FleetImporter(Processor):
                     f"{bot_user_id_env!r}"
                 )
 
-            _, _, _, api_base = self._parse_github_repo_url(gitops_repo_url)
+            github_host, _, _, api_base = self._parse_github_repo_url(gitops_repo_url)
             self.output("Minting GitHub App installation token...")
             github_token = self._get_installation_token(
                 api_base,
@@ -1491,6 +1494,7 @@ class FleetImporter(Processor):
                 script_repo_paths,
                 github_token=github_token,
                 using_github_app=using_github_app,
+                github_host=github_host,
                 bot_slug=bot_slug,
                 bot_user_id=bot_user_id,
             )
@@ -2939,6 +2943,7 @@ class FleetImporter(Processor):
         *,
         github_token: str,
         using_github_app: bool = False,
+        github_host: str = None,
         bot_slug: str = None,
         bot_user_id: int = None,
     ):
@@ -2962,6 +2967,9 @@ class FleetImporter(Processor):
             using_github_app: When True, attribute commits to the App bot using
                 ``bot_slug`` and ``bot_user_id`` so the commit author label
                 links to the bot's GitHub profile.
+            github_host: Hostname of the GitHub instance (e.g. ``github.com``
+                or a GitHub Enterprise Server host). Sets the noreply email
+                domain for bot commits; defaults to ``github.com``.
             bot_slug: App slug (the bot login is ``<bot_slug>[bot]``). Required
                 when ``using_github_app`` is True.
             bot_user_id: Numeric user ID of the ``<bot_slug>[bot]`` account.
@@ -2990,10 +2998,11 @@ class FleetImporter(Processor):
             # commit to the App's bot account so `git log` doesn't show the
             # host user. PR author is set independently by whoever calls the
             # create-PR API, but commit author is what most reviewers look at.
-            # The noreply format <user_id>+<login>@users.noreply.github.com is
+            # The noreply format <user_id>+<login>@users.noreply.<host> is
             # what makes the commit author label link back to the bot's
-            # profile in GitHub's UI; both parts are caller-supplied since the
-            # bot user ID is distinct from the App ID and the slug is whatever
+            # profile in GitHub's UI (GitHub Enterprise Server uses its own
+            # hostname). The ID and slug are caller-supplied since the bot
+            # user ID is distinct from the App ID and the slug is whatever
             # the App owner chose.
             if using_github_app:
                 if not bot_slug or bot_user_id is None:
@@ -3001,7 +3010,10 @@ class FleetImporter(Processor):
                         "using_github_app=True requires bot_slug and bot_user_id"
                     )
                 bot_name = f"{bot_slug}[bot]"
-                bot_email = f"{bot_user_id}+{bot_slug}[bot]@users.noreply.github.com"
+                noreply_host = github_host or "github.com"
+                bot_email = (
+                    f"{bot_user_id}+{bot_slug}[bot]@users.noreply.{noreply_host}"
+                )
                 subprocess.run(
                     ["git", "config", "user.name", bot_name],
                     cwd=repo_dir,
@@ -3216,7 +3228,8 @@ class FleetImporter(Processor):
         """Create a temporary GIT_ASKPASS script and the git env that uses it.
 
         The token is supplied to git via the ``GIT_AUTH_TOKEN`` env var so it
-        never lands on disk or in process argv. The askpass script answers
+        never lands on disk or in process argv. Credential helpers are
+        disabled so git always uses this token and never stores it. The askpass script answers
         both the Username and Password prompts, which lets the same auth path
         work for personal access tokens AND GitHub App installation tokens
         (the latter requires username ``x-access-token``).
@@ -3243,6 +3256,14 @@ class FleetImporter(Processor):
         git_env = {
             "GIT_ASKPASS": askpass_path,
             "GIT_AUTH_TOKEN": github_token,
+            # Git asks credential helpers (e.g. osxkeychain) before askpass.
+            # An empty credential.helper resets the helper list so a stored
+            # credential - an expired installation token from an earlier
+            # run, or a person's saved login - can't replace this run's
+            # token. Needs git 2.31+ for GIT_CONFIG_COUNT.
+            "GIT_CONFIG_COUNT": "1",
+            "GIT_CONFIG_KEY_0": "credential.helper",
+            "GIT_CONFIG_VALUE_0": "",
             "GIT_TERMINAL_PROMPT": "0",
             "PATH": os.environ.get("PATH", ""),
             "HOME": os.environ.get("HOME", ""),
