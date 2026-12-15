@@ -25,12 +25,26 @@ Mode is controlled by the `GITOPS_MODE` input variable (default: `false`). Users
 
 - **Python 3.9+**: Required by FleetImporter processor
 - **AutoPkg 2.3+**: Required for recipe execution
+- **Fleet 4.74.0+**: Required for direct mode. Fleet 5 is supported.
 - **boto3 1.18.0+**: Required for GitOps mode S3 operations (optional for direct mode)
   - Must be installed manually into AutoPkg's Python environment:
     ```bash
     /Library/AutoPkg/Python3/Python.framework/Versions/Current/bin/python3 -m pip install boto3>=1.18.0
     ```
   - Direct mode uses only native Python libraries (no external dependencies)
+
+## Upgrading
+
+### `FLEET_TEAM_ID` = 0 now targets the Unassigned fleet
+
+In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
+
+After upgrading, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing. If you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
+
+1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
+2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template).
+
+Nothing changes if `FLEET_TEAM_ID` is any other fleet, or in GitOps mode.
 
 ---
 
@@ -373,8 +387,8 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
-5. **Team vs global policies**:
-   - Direct mode: Creates team-specific policies when `FLEET_TEAM_ID` > 0, global policies when `FLEET_TEAM_ID` = 0
+5. **Policy scope**:
+   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, see [Upgrading](#upgrading)
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
@@ -398,6 +412,11 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 - Verify `FLEET_API_BASE` URL is correct and accessible
 - Check that `FLEET_API_TOKEN` has software management permissions
 - Ensure `FLEET_TEAM_ID` exists and is accessible with your token
+
+**HTTP 422, 404, or 410 errors from Fleet in direct mode**
+- FleetImporter picks Fleet 4 or Fleet 5 API routes from the server version. Check the `Detected Fleet version` line in the output
+- `Warning: Could not determine Fleet server version` means FleetImporter fell back to the Fleet 4 routes, which a Fleet 5 server rejects (usually with HTTP 422). Check that `FLEET_API_BASE` is reachable and that `/api/v1/fleet/version` responds with your token
+- Snapshot builds (`0.0.0-SNAPSHOT`) are treated as Fleet 5. Snapshots built before Fleet 5 aren't supported; upgrade the server or run a release build
 
 **GitOps mode issues**
 - Verify AWS credentials are configured
