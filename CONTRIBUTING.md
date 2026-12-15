@@ -90,6 +90,7 @@ All recipes must include these arguments in the `Input` section:
 - `NAME`: Software display name (consistent with parent recipe)
 - `self_service` must be set to `true`
 - `automatic_install` must be set to `false`
+- `setup_experience`, if set, must be `false` (installing during setup is each admin's choice, in an override)
 - `categories`: At least one category (required when `self_service: true`)
 - `gitops_mode`: Set to `false` by default (users can override to enable GitOps)
 - GitOps-specific paths (Fleet's current repo layout):

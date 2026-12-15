@@ -11,6 +11,23 @@ autopkg update-trust-info YourRecipe.fleet
 
 ## Unreleased
 
+### `automatic_install` in GitOps mode now installs on Macs that are missing the app
+
+In GitOps mode, `automatic_install: true` used to add `setup_experience: true` to the fleet YAML. That only installs the app on new Macs during setup, not on Macs you already have. In direct mode, the same setting makes Fleet install the app on every Mac in scope that doesn't have it.
+
+GitOps mode now does what direct mode does. It writes an install policy, `[Install software] <name> (pkg)`, to `<slug>-install.yml` in `FLEET_GITOPS_POLICIES_DIR` and adds it to the fleet YAML. It's the same policy Fleet creates in direct mode. Fleet only installs it on Macs the package's labels include. If FleetImporter can't read a bundle ID from the package, it skips the policy and logs a warning.
+
+To install during setup, use the new `setup_experience` setting (GitOps mode only).
+
+**Action needed** (GitOps mode, only if an override sets `automatic_install: true`):
+
+- If you meant "install on every Mac that doesn't have it", there's nothing to do. Your next run adds the install policy.
+- If you only meant "install during setup", change the override to `setup_experience: true` and `automatic_install: false`.
+
+FleetImporter doesn't remove `setup_experience: true` from entries it already wrote, so apps keep installing during setup until you delete that line from the fleet YAML.
+
+This release also fixes a GitOps crash when the fleet YAML has no `software:` section, or an empty one.
+
 ### `FLEET_TEAM_ID` is now `FLEET_ID`
 
 Fleet 5 calls teams "fleets", so two settings have new names:

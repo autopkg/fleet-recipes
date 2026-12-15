@@ -64,11 +64,12 @@ FleetImporter recipes support the following variables. Configuration can be set 
 | `FLEET_GITOPS_SOFTWARE_DIR` | Not used | Optional | `platforms/macos/software` | Directory for software YAML files in GitOps repo |
 | `FLEET_GITOPS_SCRIPTS_DIR` | Not used | Optional | `platforms/macos/scripts` | Directory for install/uninstall/post-install scripts and pre-install queries in GitOps repo |
 | `FLEET_GITOPS_ICONS_DIR` | Not used | Optional | `platforms/all/icons` | Directory for software icons in GitOps repo |
-| `FLEET_GITOPS_POLICIES_DIR` | Not used | Optional | `platforms/macos/policies` | Directory for auto-update policy YAML files in GitOps repo |
+| `FLEET_GITOPS_POLICIES_DIR` | Not used | Optional | `platforms/macos/policies` | Directory for auto-update and install policy YAML files in GitOps repo |
 | `FLEET_GITOPS_FLEET_YAML_PATH` | Not used | Optional | `fleets/workstations.yml` | Path to the fleet YAML file in the GitOps repo. Replaces `FLEET_GITOPS_TEAM_YAML_PATH`, which still works for now |
 | **Software Configuration** | | | | |
 | `self_service` | Optional | Optional | `true` | Show software in Fleet Desktop |
-| `automatic_install` | Optional | Optional | `false` | Auto-install on matching devices |
+| `automatic_install` | Optional | Optional | `false` | Install on Macs in scope that don't have the software. Direct mode: Fleet adds an "[Install software]" policy when the title is first created. GitOps mode: FleetImporter writes that policy to `FLEET_GITOPS_POLICIES_DIR` |
+| `setup_experience` | Not supported | Optional | `false` | Install on new Macs during setup (Fleet's setup experience). In direct mode, choose setup software in Fleet under Controls > Setup experience |
 | `categories` | Optional | Optional | `[]` | Categories for self-service (Browsers, Communication, Developer tools, Productivity) |
 | `labels_include_any` | Optional | Optional | `[]` | Only install on devices with these labels |
 | `labels_exclude_any` | Optional | Optional | `[]` | Exclude devices with these labels |
