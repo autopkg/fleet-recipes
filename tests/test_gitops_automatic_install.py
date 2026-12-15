@@ -10,6 +10,8 @@ setup_experience key only installs software on new Macs during setup. So:
                         like the one Fleet creates itself in direct mode
   setup_experience   -> setup_experience: true on the fleet YAML entry
 
+Also covers label scoping on the fleet YAML entry (labels_include_all).
+
 These tests run the real GitOps workflow with S3, git and GitHub stubbed out,
 and read the YAML it would have committed.
 """
@@ -70,7 +72,9 @@ POLICIES = "platforms/macos/policies"
 HASH = "a" * 64
 
 
-class TestGitOpsAutomaticInstall(unittest.TestCase):
+class GitOpsRun(unittest.TestCase):
+    """Runs the GitOps workflow; the test classes below share it."""
+
     def setUp(self):
         self.work = Path(tempfile.mkdtemp())
         self.pkg = self.work / "Example-1.2.pkg"
@@ -141,6 +145,8 @@ class TestGitOpsAutomaticInstall(unittest.TestCase):
         (entry,) = files[FLEET_YAML]["software"]["packages"]
         return entry
 
+
+class TestGitOpsAutomaticInstall(GitOpsRun):
     def test_automatic_install_writes_an_install_policy(self):
         files, staged, _ = self._run(automatic_install=True)
         path = f"{POLICIES}/example-app-install.yml"
@@ -311,6 +317,49 @@ class TestDirectModeSetupExperience(unittest.TestCase):
         with self.assertRaises(RuntimeError):
             fi._run_direct_upload_workflow()
         self.assertNotIn("setup_experience", "\n".join(messages))
+
+
+class TestGitOpsLabels(GitOpsRun):
+    """Label scoping on the fleet YAML entry."""
+
+    PKG_REF = "../platforms/macos/software/example-app.yml"
+
+    def _existing(self, **labels):
+        return {
+            "name": "W",
+            "software": {
+                "packages": [{"path": self.PKG_REF, "self_service": False, **labels}]
+            },
+        }
+
+    def test_labels_include_all_is_written(self):
+        files, _, _ = self._run(labels_include_all=["Engineering", "Apple silicon"])
+        self.assertEqual(
+            self._entry(files)["labels_include_all"], ["Engineering", "Apple silicon"]
+        )
+
+    def test_switching_label_kind_drops_the_old_key(self):
+        """Fleet rejects an entry with two kinds of label list."""
+        for old in ("labels_include_any", "labels_exclude_any"):
+            with self.subTest(old=old):
+                files, _, _ = self._run(
+                    fleet_yaml=self._existing(**{old: ["Beta"]}),
+                    labels_include_all=["Engineering"],
+                )
+                entry = self._entry(files)
+                self.assertNotIn(old, entry)
+                self.assertEqual(entry["labels_include_all"], ["Engineering"])
+
+    def test_labels_set_by_hand_stay_when_the_recipe_sets_none(self):
+        files, _, _ = self._run(
+            fleet_yaml=self._existing(labels_include_all=["Engineering"])
+        )
+        self.assertEqual(self._entry(files)["labels_include_all"], ["Engineering"])
+
+    def test_only_one_kind_of_label(self):
+        with self.assertRaises(FleetImporter.ProcessorError) as raised:
+            self._run(labels_include_all=["Engineering"], labels_include_any=["Beta"])
+        self.assertIn("Only one of", str(raised.exception))
 
 
 if __name__ == "__main__":

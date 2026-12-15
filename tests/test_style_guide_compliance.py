@@ -20,7 +20,7 @@ This validates:
 11. Categories use only supported values
 12. Process arguments: lowercase Input variables auto-pass (preferred) or use %UPPERCASE% (legacy)
 13. Vendor folder structure
-14. Only one of labels_include_any/labels_exclude_any (or LABELS_* for legacy) can be set
+14. Only one of labels_include_any/labels_exclude_any/labels_include_all (or LABELS_* for legacy) can be set
 
 Note: The validator accepts both lowercase (preferred for AutoPkg type preservation)
 and UPPERCASE (legacy) variable naming conventions.
@@ -522,11 +522,23 @@ class StyleGuideValidator:
         if labels_exclude is None:
             labels_exclude = input_section.get("LABELS_EXCLUDE_ANY")
 
+        labels_include_all = input_section.get("labels_include_all")
+
         # Check if both are set to non-empty values
         has_include = labels_include is not None and labels_include
         has_exclude = labels_exclude is not None and labels_exclude
+        has_include_all = bool(labels_include_all)
 
-        if has_include and has_exclude:
+        if has_include_all and (has_include or has_exclude):
+            self.errors.append(
+                f"{recipe_path}: labels_include_all can't be set with labels_include_any or labels_exclude_any (mutually exclusive)"
+            )
+            print(
+                f"   ❌ Label Targeting: labels_include_all is set with another label list (mutually exclusive)"
+            )
+        elif has_include_all:
+            print(f"   ✅ Label Targeting: labels_include_all only")
+        elif has_include and has_exclude:
             self.errors.append(
                 f"{recipe_path}: Cannot set both labels_include_any and labels_exclude_any (mutually exclusive)"
             )
