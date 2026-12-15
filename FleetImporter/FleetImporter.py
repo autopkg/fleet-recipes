@@ -15,6 +15,7 @@ import json
 import os
 import re
 import shutil
+import socket
 import ssl
 import subprocess
 import tempfile
@@ -41,10 +42,29 @@ DEFAULT_PLATFORM = "darwin"
 
 # Fleet version constants
 FLEET_MINIMUM_VERSION = "4.74.0"
+# Fleet 4.84 added labels_include_all for packages. Older servers would ignore
+# it and make the package available to every host.
+FLEET_LABELS_INCLUDE_ALL_VERSION = (4, 84)
+LABEL_KEYS = ("labels_include_any", "labels_exclude_any", "labels_include_all")
+# Version assumed for 0.0.0-SNAPSHOT builds. Snapshots are built from Fleet's
+# main branch, which is Fleet 5, so they need the Fleet 5 API routes.
+FLEET_SNAPSHOT_VERSION = "5.0.0"
 
 # HTTP timeout constants (in seconds)
 FLEET_VERSION_TIMEOUT = 30
 FLEET_UPLOAD_TIMEOUT = 900  # 15 minutes for large packages
+
+# Fleet 4.90+ stores its built-in categories with emoji and still accepts the
+# old plain names (LegacySoftwareCategoryNames in Fleet's server/fleet).
+LEGACY_CATEGORY_NAMES = {
+    "Browsers": "🌎 Browsers",
+    "Communication": "👬 Communication",
+    "Developer tools": "🧰 Developer tools",
+    "Productivity": "🖥️ Productivity",
+    "Security": "🔐 Security",
+    "Support": "🛟 Support",
+    "Utilities": "🛠️ Utilities",
+}
 
 # Matches an AutoPkg "%VARIABLE%" reference left unsubstituted because the
 # variable was undefined. Shared by _validate_autopkg_input and main()'s
@@ -113,9 +133,13 @@ class FleetImporter(Processor):
             "required": False,
             "description": "Fleet API token (Bearer) (required for direct mode).",
         },
+        "fleet_id": {
+            "required": False,
+            "description": "Fleet ID to upload the package to (required for direct mode; 0 is Unassigned). If not set, read from the FLEET_ID preference. Sent to Fleet as team_id on Fleet 4 and fleet_id on Fleet 5.",
+        },
         "team_id": {
             "required": False,
-            "description": "Fleet team ID to attach the uploaded package to (required for direct mode).",
+            "description": "Deprecated: use fleet_id. Read from the FLEET_TEAM_ID preference if not set.",
         },
         # --- GitOps mode ---
         "gitops_mode": {
@@ -155,10 +179,16 @@ class FleetImporter(Processor):
             "default": "platforms/macos/policies",
             "description": "Directory for auto-update policy YAMLs within GitOps repo (default: platforms/macos/policies). Use FLEET_GITOPS_POLICIES_DIR environment variable.",
         },
+        # No "default" on these two: AutoPkg would fill it in, and the
+        # deprecated name would always look set. _resolve_renamed_settings()
+        # applies the default.
+        "gitops_fleet_yaml_path": {
+            "required": False,
+            "description": "Path to the fleet YAML file within the GitOps repo, e.g. fleets/fleet-name.yml (default: fleets/workstations.yml). If not set, read from the FLEET_GITOPS_FLEET_YAML_PATH preference.",
+        },
         "gitops_team_yaml_path": {
             "required": False,
-            "default": "fleets/workstations.yml",
-            "description": "Path to team YAML file within GitOps repo (default: fleets/workstations.yml), e.g., fleets/team-name.yml. Use FLEET_GITOPS_TEAM_YAML_PATH environment variable.",
+            "description": "Deprecated: use gitops_fleet_yaml_path. Read from FLEET_GITOPS_TEAM_YAML_PATH if not set.",
         },
         "github_token": {
             "required": False,
@@ -197,7 +227,20 @@ class FleetImporter(Processor):
         "automatic_install": {
             "required": False,
             "default": False,
-            "description": "macOS-only: automatically install on hosts that don't have this software.",
+            "description": (
+                "macOS-only: automatically install on hosts that don't have this "
+                "software. Direct mode: Fleet adds an install policy when the title "
+                "is first created. GitOps mode: FleetImporter writes an install "
+                "policy next to the auto-update policy."
+            ),
+        },
+        "setup_experience": {
+            "required": False,
+            "default": False,
+            "description": (
+                "GitOps mode only: install this software on new Macs during "
+                "setup (Fleet's setup experience). Direct mode ignores it."
+            ),
         },
         "labels_include_any": {
             "required": False,
@@ -208,6 +251,11 @@ class FleetImporter(Processor):
             "required": False,
             "default": [],
             "description": "List of label names - software is excluded from hosts with ANY of these labels.",
+        },
+        "labels_include_all": {
+            "required": False,
+            "default": [],
+            "description": "List of label names - software is available on hosts with ALL of these labels. Fleet 4.84+. Use only one of labels_include_any, labels_exclude_any or labels_include_all.",
         },
         "install_script": {
             "required": False,
@@ -279,6 +327,18 @@ class FleetImporter(Processor):
         },
         "fleet_importer_summary_result": {
             "description": "Summary of the FleetImporter run. This variable is ingested by AutoPkg's own `summary_results`, and outputted into the PLIST report created when running AutoPkg with `--report-plist`. Note that this variable will only be set when a package is uploaded to Fleet (direct mode) or a pull request is created (GitOps mode)."
+        },
+        "fleet_importer_deprecation_summary_result": {
+            "description": "Deprecated settings this recipe still uses, and what to rename them to, shown in AutoPkg's run summary and report plist. Only set when one is in use."
+        },
+        "fleet_importer_policy_warning_summary_result": {
+            "description": "Old global auto-update policies to delete in Fleet, shown in AutoPkg's run summary and report plist. Only set when one is found (direct mode, FLEET_ID 0 with automatic_update)."
+        },
+        "fleet_importer_category_warning_summary_result": {
+            "description": "Categories Fleet didn't save because it has no category by that name in this fleet, shown in AutoPkg's run summary and report plist. Only set when one is dropped (direct mode)."
+        },
+        "fleet_importer_warning_summary_result": {
+            "description": "Software titles with packages that need attention in Fleet, shown in AutoPkg's run summary and report plist. Only set when there's something to do (direct mode, Fleet 4.90+)."
         },
     }
 
@@ -360,26 +420,68 @@ class FleetImporter(Processor):
 
         return policy_name
 
+    # Major Fleet version, set after the server version check. Defaults to the
+    # 4.x API routes until the version is known.
+    _fleet_major = 4
+
+    @property
+    def _fleet_id_param(self) -> str:
+        """Name of the fleet ID query parameter and form field.
+
+        Fleet 5 renamed team_id to fleet_id and rejects team_id (422). Every
+        Fleet 4 release accepts team_id (4.82+ also accepts fleet_id, but
+        not on every endpoint), so Fleet 4 keeps the name it always used.
+
+        TODO: always use fleet_id when Fleet 4 support ends.
+        """
+        return "fleet_id" if self._fleet_major >= 5 else "team_id"
+
+    @staticmethod
+    def _parse_fleet_major(fleet_version: str) -> int:
+        """Return the major version from a string like "5.0.0" or "4.74.1-dev"."""
+        try:
+            return int(fleet_version.split("-")[0].split(".")[0])
+        except (ValueError, IndexError, AttributeError):
+            return 4
+
+    def _policy_urls(self, fleet_api_base: str, fleet_id: int) -> tuple[str, str, str]:
+        """Return (list_url, create_url, item_url_template) for fleet policies.
+
+        Fleet 5 removed the per-team routes in favor of /policies, with fleet_id
+        as a query parameter (list) or in the request body (create). Fleet 4
+        keeps /teams/{id}/policies, which every 4.x release serves (4.82+ as
+        a deprecated alias of /fleets/{id}/policies). fleet_id 0 is the
+        Unassigned fleet ("No team") on both versions.
+        item_url_template takes a {policy_id} placeholder.
+
+        TODO: drop the 4.x branch when Fleet 4 support ends.
+        """
+        api = f"{fleet_api_base}/api/v1/fleet"
+        if self._fleet_major >= 5:
+            return (
+                f"{api}/policies?fleet_id={fleet_id}",
+                f"{api}/policies",
+                f"{api}/policies/{{policy_id}}",
+            )
+        root = f"{api}/teams/{fleet_id}/policies"
+        return (root, root, f"{root}/{{policy_id}}")
+
     def _find_existing_policy(
-        self, fleet_api_base: str, fleet_token: str, team_id: int, policy_name: str
+        self, fleet_api_base: str, fleet_token: str, fleet_id: int, policy_name: str
     ) -> dict | None:
         """Find existing policy by name.
 
         Args:
             fleet_api_base: Fleet base URL
             fleet_token: Fleet API token
-            team_id: Team ID (0 for global)
+            fleet_id: Fleet ID (0 for Unassigned)
             policy_name: Policy name to search for
 
         Returns:
             Policy dict if found, None otherwise
         """
         try:
-            # Determine endpoint based on team_id
-            if team_id == 0:
-                endpoint = f"{fleet_api_base}/api/v1/fleet/global/policies"
-            else:
-                endpoint = f"{fleet_api_base}/api/v1/fleet/teams/{team_id}/policies"
+            endpoint, _, _ = self._policy_urls(fleet_api_base, fleet_id)
 
             headers = {
                 "Authorization": f"Bearer {fleet_token}",
@@ -392,12 +494,24 @@ class FleetImporter(Processor):
             ) as resp:
                 if resp.getcode() == 200:
                     data = json.loads(resp.read().decode())
-                    policies = data.get("policies", [])
+                    policies = data.get("policies") or []
 
-                    # Search for policy by name
+                    # Search for policy by name, in the target fleet only.
+                    # The list endpoints return only that fleet's policies
+                    # (Fleet 4 puts global ones under inherited_policies;
+                    # Fleet 5.0 leaves them out), but a global policy with
+                    # the same name must never match: Fleet won't attach the
+                    # install automation to it. Global policies report null,
+                    # and Unassigned reports 0, so compare exactly. Fleet 5
+                    # reports team_id null on every policy, so read the
+                    # field for this version.
+                    fleet_key = self._fleet_id_param
                     for policy in policies:
-                        if policy.get("name") == policy_name:
-                            return policy
+                        if policy.get("name") != policy_name:
+                            continue
+                        if fleet_key in policy and policy[fleet_key] != fleet_id:
+                            continue
+                        return policy
         except (
             urllib.error.HTTPError,
             urllib.error.URLError,
@@ -407,30 +521,97 @@ class FleetImporter(Processor):
 
         return None
 
+    def _warn_about_global_policy(
+        self, fleet_api_base: str, fleet_token: str, policy_name: str
+    ):
+        """Warn if an old global policy has this auto-update policy's name.
+
+        Before Fleet 5 support, fleet ID 0 created the auto-update policy as
+        a global ("All fleets") policy, which never installed anything. It now
+        goes in Unassigned, and the old global policy is left behind, reporting
+        hosts as failing. Warn on every run until it's deleted, and set
+        fleet_importer_policy_warning_summary_result for AutoPkg's run summary.
+        FleetImporter never deletes it. A failed check doesn't stop the run.
+        """
+        api = f"{fleet_api_base}/api/v1/fleet"
+        # Fleet 5 lists global policies at /policies without a fleet_id.
+        url = f"{api}/policies" if self._fleet_major >= 5 else f"{api}/global/policies"
+        headers = {
+            "Authorization": f"Bearer {fleet_token}",
+            "Accept": "application/json",
+        }
+        try:
+            with urllib.request.urlopen(
+                urllib.request.Request(url, headers=headers),
+                timeout=FLEET_VERSION_TIMEOUT,
+                context=self._get_ssl_context(),
+            ) as resp:
+                policies = json.loads(resp.read().decode()).get("policies") or []
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            json.JSONDecodeError,
+            AttributeError,
+            TimeoutError,
+            socket.timeout,
+        ) as e:
+            self.output(
+                f"Could not check for an old global policy named {policy_name}: "
+                f"{str(e) or type(e).__name__}"
+            )
+            return
+
+        old = next((p for p in policies if p.get("name") == policy_name), None)
+        if not old:
+            return
+        action = (
+            "Delete this global policy in Fleet. It never installed updates, and "
+            "the policy in Unassigned replaces it"
+        )
+        self.output(
+            f"Warning: Old global policy {policy_name} (ID {old.get('id')}): {action}."
+        )
+        # AutoPkg measures every value with len(), so they must all be strings.
+        self.env["fleet_importer_policy_warning_summary_result"] = {
+            "summary_text": "The following old global policies can be deleted in Fleet:",
+            "report_fields": ["policy", "policy_id", "action"],
+            "data": {
+                "policy": policy_name,
+                "policy_id": str(old.get("id")),
+                "action": action,
+            },
+        }
+
     def _create_or_update_policy_direct(
         self,
         fleet_api_base: str,
         fleet_token: str,
-        team_id: int,
+        fleet_id: int,
         software_title: str,
         version: str,
         title_id: int,
         pkg_path: str,
+        package_id: int | None = None,
     ):
         """Create or update auto-update policy via Fleet API.
 
         Args:
             fleet_api_base: Fleet base URL
             fleet_token: Fleet API token
-            team_id: Team ID (0 for global)
+            fleet_id: Fleet ID (0 for Unassigned)
             software_title: Software title
             version: Software version
             title_id: Software title ID for linking policy to package
             pkg_path: Path to package file for bundle ID extraction
+            package_id: Package the policy installs. Set this when the server
+                supports several packages per title; with only a title ID, Fleet
+                installs the title's first-added package.
         """
         # Build policy name
         policy_name = self._format_policy_name(software_title)
         self.output(f"Auto-update policy name: {policy_name}")
+        if fleet_id == 0:
+            self._warn_about_global_policy(fleet_api_base, fleet_token, policy_name)
 
         # Build version detection query
         query_template = self.env.get("auto_update_policy_query", "").strip()
@@ -457,7 +638,7 @@ class FleetImporter(Processor):
 
         # Check if policy already exists
         existing_policy = self._find_existing_policy(
-            fleet_api_base, fleet_token, team_id, policy_name
+            fleet_api_base, fleet_token, fleet_id, policy_name
         )
 
         # Prepare policy payload
@@ -470,12 +651,18 @@ class FleetImporter(Processor):
             "critical": False,
             "software_title_id": title_id,
         }
+        if package_id:
+            # Accepted from Fleet 4.91.
+            payload["software_package_id"] = package_id
 
-        # Determine endpoint based on team_id
-        if team_id == 0:
-            base_endpoint = f"{fleet_api_base}/api/v1/fleet/global/policies"
-        else:
-            base_endpoint = f"{fleet_api_base}/api/v1/fleet/teams/{team_id}/policies"
+        if self._fleet_major >= 5:
+            # Fleet 5 requires automation_type with software_title_id on create
+            # ("software_title_id requires automation_type"). Sending it on
+            # update too lets a PATCH attach the install automation to a policy
+            # that doesn't have it yet. Fleet 4 has no automation_type field.
+            payload["automation_type"] = "software"
+
+        _, create_endpoint, item_endpoint = self._policy_urls(fleet_api_base, fleet_id)
 
         headers = {
             "Authorization": f"Bearer {fleet_token}",
@@ -487,7 +674,7 @@ class FleetImporter(Processor):
             if existing_policy:
                 # Update existing policy
                 policy_id = existing_policy["id"]
-                endpoint = f"{base_endpoint}/{policy_id}"
+                endpoint = item_endpoint.format(policy_id=policy_id)
                 self.output(f"Updating existing auto-update policy (ID: {policy_id})")
 
                 req = urllib.request.Request(
@@ -498,7 +685,10 @@ class FleetImporter(Processor):
                 )
             else:
                 # Create new policy
-                endpoint = base_endpoint
+                endpoint = create_endpoint
+                if self._fleet_major >= 5:
+                    # Fleet 5 picks the policy's fleet from the request body.
+                    payload["fleet_id"] = fleet_id
                 self.output("Creating new auto-update policy")
 
                 req = urllib.request.Request(
@@ -618,13 +808,75 @@ class FleetImporter(Processor):
         # Return repo-relative path for Git operations
         return f"{policies_dir}/{policy_filename}"
 
+    def _create_install_policy_gitops(
+        self,
+        repo_dir: str,
+        policies_dir: str,
+        software_title: str,
+        pkg_path: str,
+        hash_sha256: str,
+    ):
+        """Write a policy that installs the package on Macs that don't have it.
+
+        This is what Fleet creates itself when a package is uploaded with
+        automatic_install in direct mode: same name, description and query,
+        so a fleet moving from direct mode to GitOps keeps one policy.
+
+        Args:
+            repo_dir: Path to Git repository
+            policies_dir: Repo-relative directory for policy YAMLs
+            software_title: Software title
+            pkg_path: Path to package file for bundle ID extraction
+            hash_sha256: SHA-256 hash of the package, for install_software
+
+        Returns:
+            Repo-relative path of the policy YAML, or None if the package has
+            no bundle ID to check for.
+        """
+        bundle_id = self._extract_bundle_id_from_pkg(Path(pkg_path))
+        if not bundle_id:
+            self.output(
+                "Warning: Could not extract a bundle ID from the package, so "
+                "FleetImporter can't tell which Macs are missing it. Skipping "
+                "the install policy."
+            )
+            return None
+
+        safe_bundle_id = bundle_id.replace("'", "''")
+        policy_yaml = {
+            "name": f"[Install software] {software_title} (pkg)",
+            "query": f"SELECT 1 FROM apps WHERE bundle_identifier = '{safe_bundle_id}';",
+            "description": (
+                f"Policy triggers automatic install of {software_title} on each "
+                "host that's missing this software. Managed by AutoPkg."
+            ),
+            "resolution": f"This device will automatically install {software_title}",
+            "platform": "darwin",
+            "critical": False,
+            "install_software": {
+                "hash_sha256": hash_sha256,
+            },
+        }
+
+        policies_path = Path(repo_dir) / policies_dir
+        policies_path.mkdir(parents=True, exist_ok=True)
+        policy_filename = f"{self._slugify(software_title)}-install.yml"
+        self.output(f"Writing install policy to: {policies_dir}/{policy_filename}")
+        # Fleet expects a list of policies in a file referenced via `path:`.
+        self._write_yaml(policies_path / policy_filename, [policy_yaml])
+        return f"{policies_dir}/{policy_filename}"
+
     def main(self):
         # Check if GitOps mode is enabled
         gitops_mode = bool(self.env.get("gitops_mode", False))
         self._import_occurred = False
-        # clear any pre-existing summary result
-        if "fleet_importer_summary_result" in self.env:
-            del self.env["fleet_importer_summary_result"]
+        # clear any pre-existing summary results
+        self.env.pop("fleet_importer_summary_result", None)
+        self.env.pop("fleet_importer_warning_summary_result", None)
+        self.env.pop("fleet_importer_policy_warning_summary_result", None)
+        self.env.pop("fleet_importer_category_warning_summary_result", None)
+        self.env.pop("fleet_importer_deprecation_summary_result", None)
+        self._resolve_renamed_settings(gitops_mode)
 
         if gitops_mode:
             self._run_gitops_workflow()
@@ -633,8 +885,6 @@ class FleetImporter(Processor):
                 self.env["fleet_api_token"] = self.env.get("FLEET_API_TOKEN")
             if _is_unresolved_autopkg_value(self.env.get("fleet_api_base")):
                 self.env["fleet_api_base"] = self.env.get("FLEET_API_BASE")
-            if _is_unresolved_autopkg_value(self.env.get("team_id")):
-                self.env["team_id"] = self.env.get("FLEET_TEAM_ID")
             self._run_direct_upload_workflow()
 
         # Only report a summary when something was actually imported; skip
@@ -643,6 +893,85 @@ class FleetImporter(Processor):
         # post-run webhook) don't see false "new items imported" reports.
         if self._import_occurred:
             self._build_run_summary()
+
+    # Settings renamed to match Fleet 5, which calls teams "fleets":
+    # (new input, new preference, old input, old preference, default, mode).
+    # The old names keep working, with a deprecation warning.
+    RENAMED_SETTINGS = (
+        ("fleet_id", "FLEET_ID", "team_id", "FLEET_TEAM_ID", None, "direct"),
+        (
+            "gitops_fleet_yaml_path",
+            "FLEET_GITOPS_FLEET_YAML_PATH",
+            "gitops_team_yaml_path",
+            "FLEET_GITOPS_TEAM_YAML_PATH",
+            "fleets/workstations.yml",
+            "gitops",
+        ),
+    )
+
+    def _resolve_renamed_settings(self, gitops_mode: bool):
+        """Set each renamed input from its new or old name.
+
+        For each name, a processor argument beats a preference or recipe Input
+        variable. If the new and old names are both set to different values,
+        stop: guessing could upload to the wrong fleet. Old names in use are
+        listed in fleet_importer_deprecation_summary_result, which AutoPkg shows
+        in its run summary on every run, since processor output is hidden by
+        default.
+        """
+        mode = "gitops" if gitops_mode else "direct"
+        renames = []
+        for (
+            new_arg,
+            new_pref,
+            old_arg,
+            old_pref,
+            default,
+            used_in,
+        ) in self.RENAMED_SETTINGS:
+            if used_in != mode:
+                continue
+
+            def first_set(*keys):
+                for key in keys:
+                    value = self.env.get(key)
+                    if not _is_unresolved_autopkg_value(value):
+                        return key, value
+                return None, None
+
+            new_key, new_value = first_set(new_arg, new_pref)
+            old_key, old_value = first_set(old_arg, old_pref)
+            renames += [
+                f"{key} to {new}"
+                for key, new in ((old_arg, new_arg), (old_pref, new_pref))
+                if not _is_unresolved_autopkg_value(self.env.get(key))
+            ]
+            if new_key and old_key and str(new_value).strip() != str(old_value).strip():
+                raise ProcessorError(
+                    f"{new_key} is {new_value!r} but {old_key} is {old_value!r}. "
+                    f"{old_key} is the old name for {new_key}, so FleetImporter "
+                    f"can't tell which you want. Remove {old_key} from your AutoPkg "
+                    "preferences and recipe overrides, and set only the new name."
+                )
+            value = new_value if new_key else old_value
+            self.env[new_arg] = default if value is None else value
+
+        if not renames:
+            return
+        self.output(
+            "Warning: Deprecated FleetImporter settings: rename "
+            f"{', '.join(renames)} in your AutoPkg preferences and recipe overrides."
+        )
+        recipe = os.path.basename(self.env.get("RECIPE_PATH", "")) or str(
+            self.env.get("software_title", "")
+        )
+        recipe = re.sub(r"\.recipe(\.yaml|\.plist)?$", "", recipe)
+        self.env["fleet_importer_deprecation_summary_result"] = {
+            "summary_text": "The following recipes use deprecated FleetImporter "
+            "settings. Rename them in your AutoPkg preferences and recipe overrides:",
+            "report_fields": ["recipe", "rename"],
+            "data": {"recipe": recipe, "rename": ", ".join(renames)},
+        }
 
     def _build_run_summary(self):
         gitops_mode = bool(self.env.get("gitops_mode", False))
@@ -699,26 +1028,46 @@ class FleetImporter(Processor):
         # Validate required direct mode parameters
         fleet_api_base = self.env.get("fleet_api_base")
         fleet_token = self.env.get("fleet_api_token")
-        team_id = self.env.get("team_id")
+        fleet_id = self.env.get("fleet_id")
 
-        if not all([fleet_api_base, fleet_token, team_id]):
+        # fleet_id can't use a truthiness check: 0 (the Unassigned fleet) is
+        # valid, including as an int from a recipe or `defaults write -int`.
+        if (
+            not fleet_api_base
+            or not fleet_token
+            or _is_unresolved_autopkg_value(fleet_id)
+        ):
             raise ProcessorError(
-                "Direct mode requires: fleet_api_base, fleet_api_token, and team_id. "
+                "Direct mode requires: fleet_api_base, fleet_api_token, and fleet_id. "
                 "These can be set via recipe Input variables or AutoPkg preferences:\n"
                 "  defaults write com.github.autopkg FLEET_API_BASE 'https://fleet.example.com'\n"
                 "  defaults write com.github.autopkg FLEET_API_TOKEN 'your-token'\n"
-                "  defaults write com.github.autopkg FLEET_TEAM_ID '1'"
+                "  defaults write com.github.autopkg FLEET_ID '1'"
             )
 
         # Now safe to use - strip/convert values
         fleet_api_base = fleet_api_base.rstrip("/")
-        team_id = int(team_id)
+        try:
+            fleet_id = int(fleet_id)
+        except (TypeError, ValueError):
+            raise ProcessorError(
+                f"fleet_id must be a number (0 for Unassigned), not {fleet_id!r}."
+            )
 
         # Fleet deployment options
         self_service = bool(self.env.get("self_service", False))
         automatic_install = bool(self.env.get("automatic_install", False))
+        if self.env.get("setup_experience"):
+            # Fleet's API only sets install-during-setup by replacing the whole
+            # setup software list for a fleet, so direct mode leaves it alone.
+            self.output(
+                "Warning: setup_experience only works in GitOps mode. In direct "
+                "mode, choose setup software in Fleet under Controls > Setup "
+                "experience."
+            )
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
+        labels_include_all = list(self.env.get("labels_include_all", []))
         categories = list(self.env.get("categories", []))
 
         # Display name: optional custom display name for Fleet UI
@@ -743,11 +1092,10 @@ class FleetImporter(Processor):
             self.env.get("post_install_script", "")
         )
 
-        # Validate label targeting - only one of include/exclude allowed
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified, not both."
-            )
+        # Validate label targeting - Fleet allows only one kind
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         # Validate categories - required when self_service is enabled
         if self_service and not categories:
@@ -767,13 +1115,21 @@ class FleetImporter(Processor):
                 f"This processor requires Fleet v{FLEET_MINIMUM_VERSION} or higher. "
                 f"Please upgrade your Fleet server to a supported version."
             )
+        self._fleet_major = self._parse_fleet_major(fleet_version)
+        if labels_include_all and not self._supports_labels_include_all(fleet_version):
+            raise ProcessorError(
+                f"labels_include_all needs Fleet 4.84 or later, and this server "
+                f"runs {fleet_version}. Older Fleet ignores it, which would make "
+                "the package available to every host. Upgrade Fleet or use "
+                "labels_include_any."
+            )
 
         # Check if package already exists in Fleet
         self.output(
             f"Checking if {software_title} {version} already exists in Fleet..."
         )
         existing_package = self._check_existing_package(
-            fleet_api_base, fleet_token, team_id, software_title, version, pkg_path
+            fleet_api_base, fleet_token, fleet_id, software_title, version, pkg_path
         )
 
         if existing_package:
@@ -791,6 +1147,18 @@ class FleetImporter(Processor):
             self.env["fleet_installer_id"] = None
             self.env["hash_sha256"] = hash_sha256
 
+            package_id = None
+            if title_id:
+                packages = self._get_title_packages(
+                    fleet_api_base, fleet_token, fleet_id, title_id
+                )
+                package_id = self._match_package_id(
+                    packages, hash_sha256, pkg_path.name
+                )
+                self._warn_about_other_packages(
+                    software_title, title_id, packages, package_id
+                )
+
             # Update display name if provided (even for existing packages)
             if title_id and display_name:
                 self.output(
@@ -801,8 +1169,9 @@ class FleetImporter(Processor):
                         fleet_api_base,
                         fleet_token,
                         title_id,
-                        team_id,
+                        fleet_id,
                         display_name,
+                        package_id,
                     )
                 except Exception as e:
                     # Log warning but don't fail the entire workflow
@@ -819,11 +1188,12 @@ class FleetImporter(Processor):
                     self._create_or_update_policy_direct(
                         fleet_api_base,
                         fleet_token,
-                        team_id,
+                        fleet_id,
                         software_title,
                         version,
                         title_id,
                         pkg_path,
+                        package_id,
                     )
                 except Exception as e:
                     # Log warning but don't fail the entire workflow
@@ -833,72 +1203,34 @@ class FleetImporter(Processor):
                     )
             return
 
-        # Upload to Fleet
-        self.output("Uploading package to Fleet...")
-        upload_info = self._fleet_upload_package(
+        # Fleet 4.90+ lets a title hold several packages, so uploading a new
+        # version adds a second package instead of failing with a 409. Find the
+        # package this version supersedes first, and replace it.
+        software_package = None
+        replaceable = self._find_package_to_replace(
             fleet_api_base,
             fleet_token,
-            pkg_path,
+            fleet_id,
             software_title,
-            version,
-            team_id,
-            self_service,
-            automatic_install,
+            display_name,
+            pkg_path,
             labels_include_any,
             labels_exclude_any,
-            install_script,
-            uninstall_script,
-            pre_install_query,
-            post_install_script,
-            categories,
-            display_name,
+            labels_include_all=labels_include_all,
         )
-
-        if not upload_info:
-            raise ProcessorError("Fleet package upload failed; no data returned")
-
-        # POST /software/package only ever creates the first installer for a
-        # title; Fleet returns 409 if the title already has one (from an
-        # earlier AutoPkg run's installer, or a manual upload in the UI). Since
-        # _check_existing_package() already ruled out an identical hash/filename
-        # match, this is a genuinely new version that's blocked only because
-        # Fleet has no "upsert" on the create endpoint. Recover by finding the
-        # existing title and pushing the new version via the update endpoint
-        # instead (PATCH .../software/titles/:id/package), which does version.
-        if upload_info.get("package_exists"):
-            existing_title_name = upload_info.get("existing_title_name")
-            resolved_title_id = None
-            if existing_title_name:
-                resolved_title_id = self._find_software_title_id_by_name(
-                    fleet_api_base, fleet_token, team_id, existing_title_name
-                )
-
-            if not resolved_title_id:
-                self.output(
-                    "Could not resolve the existing software title to replace its "
-                    "installer. Exiting gracefully without updating Fleet."
-                )
-                self.env["fleet_title_id"] = None
-                self.env["fleet_installer_id"] = None
-                return
-
-            if automatic_install:
-                self.output(
-                    "Warning: automatic_install has no effect when replacing the "
-                    "installer of an existing software title; it only applies "
-                    "when a title is first created."
-                )
-
+        if replaceable:
             self.output(
-                f"Software title '{existing_title_name}' (ID: {resolved_title_id}) "
-                "already has an installer. Replacing it with the new version..."
+                f"Software title '{replaceable['title_name']}' "
+                f"(ID: {replaceable['title_id']}) already has a package "
+                f"(ID: {replaceable['installer_id']}). Replacing it with the new "
+                "version..."
             )
             software_package = self._fleet_update_package_installer(
                 fleet_api_base,
                 fleet_token,
-                resolved_title_id,
+                replaceable["title_id"],
                 pkg_path,
-                team_id,
+                fleet_id,
                 self_service,
                 labels_include_any,
                 labels_exclude_any,
@@ -908,17 +1240,53 @@ class FleetImporter(Processor):
                 post_install_script,
                 categories,
                 display_name,
+                replaceable["installer_id"],
+                labels_include_all=labels_include_all,
             )
             if not software_package:
                 self.output(
                     "Warning: Failed to replace the existing installer. "
                     "Exiting gracefully without updating Fleet."
                 )
-                self.env["fleet_title_id"] = resolved_title_id
+                self.env["fleet_title_id"] = replaceable["title_id"]
                 self.env["fleet_installer_id"] = None
                 return
-        else:
-            software_package = upload_info.get("software_package", {})
+            if software_package.get("different_software"):
+                self.output(
+                    "Fleet reports that title is different software. "
+                    "Uploading as a new package instead."
+                )
+                software_package = None
+            elif automatic_install:
+                self.output(
+                    "Warning: automatic_install has no effect when replacing the "
+                    "installer of an existing software title; it only applies "
+                    "when a title is first created."
+                )
+
+        uploaded_as_new = not software_package
+        if uploaded_as_new:
+            software_package = self._upload_new_package(
+                fleet_api_base,
+                fleet_token,
+                pkg_path,
+                software_title,
+                version,
+                fleet_id,
+                self_service,
+                automatic_install,
+                labels_include_any,
+                labels_exclude_any,
+                install_script,
+                uninstall_script,
+                pre_install_query,
+                post_install_script,
+                categories,
+                display_name,
+                labels_include_all=labels_include_all,
+            )
+            if software_package is None:
+                return
 
         self._import_occurred = True
 
@@ -935,6 +1303,23 @@ class FleetImporter(Processor):
         self.env["fleet_installer_id"] = installer_id
         if hash_sha256:
             self.env["hash_sha256"] = hash_sha256
+
+        self._warn_about_dropped_categories(
+            software_title, title_id, categories, software_package
+        )
+
+        # Servers that allow several packages per title need to be told which
+        # one to edit or install. Older servers don't list packages.
+        package_id = None
+        if title_id:
+            packages = self._get_title_packages(
+                fleet_api_base, fleet_token, fleet_id, title_id
+            )
+            if packages:
+                package_id = installer_id
+                self._warn_about_other_packages(
+                    software_title, title_id, packages, package_id, uploaded_as_new
+                )
 
         # Upload icon if provided
         icon_path_str = self.env.get("icon", "").strip()
@@ -961,7 +1346,7 @@ class FleetImporter(Processor):
                     fleet_api_base,
                     fleet_token,
                     title_id,
-                    team_id,
+                    fleet_id,
                     icon_path,
                 )
             else:
@@ -980,7 +1365,7 @@ class FleetImporter(Processor):
                         fleet_api_base,
                         fleet_token,
                         title_id,
-                        team_id,
+                        fleet_id,
                         extracted_icon_path,
                     )
                 finally:
@@ -1005,8 +1390,9 @@ class FleetImporter(Processor):
                     fleet_api_base,
                     fleet_token,
                     title_id,
-                    team_id,
+                    fleet_id,
                     display_name,
+                    package_id,
                 )
             except Exception as e:
                 # Log warning but don't fail the entire workflow
@@ -1023,11 +1409,12 @@ class FleetImporter(Processor):
                 self._create_or_update_policy_direct(
                     fleet_api_base,
                     fleet_token,
-                    team_id,
+                    fleet_id,
                     software_title,
                     version,
                     title_id,
                     pkg_path,
+                    package_id,
                 )
             except Exception as e:
                 # Log warning but don't fail the entire workflow
@@ -1040,6 +1427,129 @@ class FleetImporter(Processor):
                 "Warning: Auto-update policy enabled but no software title ID available. "
                 "Skipping policy creation."
             )
+
+    def _upload_new_package(
+        self,
+        fleet_api_base: str,
+        fleet_token: str,
+        pkg_path: Path,
+        software_title: str,
+        version: str,
+        fleet_id: int,
+        self_service: bool,
+        automatic_install: bool,
+        labels_include_any: list[str],
+        labels_exclude_any: list[str],
+        install_script: str,
+        uninstall_script: str,
+        pre_install_query: str,
+        post_install_script: str,
+        categories: list[str],
+        display_name: str,
+        labels_include_all: list[str] | None = None,
+    ) -> dict | None:
+        """Upload a package, replacing the title's installer if Fleet returns 409.
+
+        Returns the software package dict, or None if Fleet wasn't updated (the
+        output variables are already set in that case).
+        """
+        # Upload to Fleet
+        self.output("Uploading package to Fleet...")
+        upload_info = self._fleet_upload_package(
+            fleet_api_base,
+            fleet_token,
+            pkg_path,
+            software_title,
+            version,
+            fleet_id,
+            self_service,
+            automatic_install,
+            labels_include_any,
+            labels_exclude_any,
+            install_script,
+            uninstall_script,
+            pre_install_query,
+            post_install_script,
+            categories,
+            display_name,
+            labels_include_all=labels_include_all,
+        )
+
+        if not upload_info:
+            raise ProcessorError("Fleet package upload failed; no data returned")
+
+        # Before Fleet 4.90, POST /software/package only ever creates the first
+        # installer for a title; Fleet returns 409 if the title already has one
+        # (from an earlier AutoPkg run, or a manual upload in the UI). Since
+        # _check_existing_package() already ruled out an identical hash/filename
+        # match, this is a genuinely new version that's blocked only because
+        # Fleet has no "upsert" on the create endpoint. Recover by finding the
+        # existing title and pushing the new version via the update endpoint
+        # instead (PATCH .../software/titles/:id/package), which does version.
+        if upload_info.get("package_exists"):
+            existing_title_name = upload_info.get("existing_title_name")
+            resolved_title_id = None
+            if existing_title_name:
+                resolved_title_id = self._find_software_title_id_by_name(
+                    fleet_api_base, fleet_token, fleet_id, existing_title_name
+                )
+
+            if not resolved_title_id:
+                self.output(
+                    "Could not resolve the existing software title to replace its "
+                    "installer. Exiting gracefully without updating Fleet."
+                )
+                self.env["fleet_title_id"] = None
+                self.env["fleet_installer_id"] = None
+                return None
+
+            if automatic_install:
+                self.output(
+                    "Warning: automatic_install has no effect when replacing the "
+                    "installer of an existing software title; it only applies "
+                    "when a title is first created."
+                )
+
+            self.output(
+                f"Software title '{existing_title_name}' (ID: {resolved_title_id}) "
+                "already has an installer. Replacing it with the new version..."
+            )
+            software_package = self._fleet_update_package_installer(
+                fleet_api_base,
+                fleet_token,
+                resolved_title_id,
+                pkg_path,
+                fleet_id,
+                self_service,
+                labels_include_any,
+                labels_exclude_any,
+                install_script,
+                uninstall_script,
+                pre_install_query,
+                post_install_script,
+                categories,
+                display_name,
+                labels_include_all=labels_include_all,
+            )
+            if not software_package:
+                self.output(
+                    "Warning: Failed to replace the existing installer. "
+                    "Exiting gracefully without updating Fleet."
+                )
+                self.env["fleet_title_id"] = resolved_title_id
+                self.env["fleet_installer_id"] = None
+                return None
+            if software_package.get("different_software"):
+                self.output(
+                    "Warning: Fleet rejected the package as different software. "
+                    "Exiting gracefully without updating Fleet."
+                )
+                self.env["fleet_title_id"] = resolved_title_id
+                self.env["fleet_installer_id"] = None
+                return None
+            return software_package
+
+        return upload_info.get("software_package") or {}
 
     def _run_gitops_workflow(self):
         """Run the GitOps workflow: upload to S3, update YAML, create PR."""
@@ -1081,8 +1591,8 @@ class FleetImporter(Processor):
         gitops_policies_dir = self._validate_autopkg_input(
             "gitops_policies_dir", "platforms/macos/policies"
         )
-        gitops_team_yaml_path = self._validate_autopkg_input(
-            "gitops_team_yaml_path", "fleets/workstations.yml"
+        gitops_fleet_yaml_path = self._validate_autopkg_input(
+            "gitops_fleet_yaml_path", "fleets/workstations.yml"
         )
         github_repo_base_branch = self._validate_autopkg_input(
             "github_repo_base_branch", "main"
@@ -1109,8 +1619,10 @@ class FleetImporter(Processor):
         # Fleet deployment options
         self_service = bool(self.env.get("self_service", True))
         automatic_install = bool(self.env.get("automatic_install", False))
+        setup_experience = bool(self.env.get("setup_experience", False))
         labels_include_any = list(self.env.get("labels_include_any", []))
         labels_exclude_any = list(self.env.get("labels_exclude_any", []))
+        labels_include_all = list(self.env.get("labels_include_all", []))
         categories = list(self.env.get("categories", []))
 
         # Display name: optional custom display name for Fleet UI
@@ -1137,11 +1649,10 @@ class FleetImporter(Processor):
 
         icon_path_str = self.env.get("icon", "").strip()
 
-        # Validate label targeting - only one of include/exclude allowed
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified, not both."
-            )
+        # Validate label targeting - Fleet allows only one kind
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         # Validate categories - required when self_service is enabled
         if self_service and not categories:
@@ -1323,19 +1834,49 @@ class FleetImporter(Processor):
                 display_name,
             )
 
-            # Update team YAML file to reference the package
-            self.output(f"Updating team YAML: {gitops_team_yaml_path}")
-            team_yaml_path = Path(temp_dir) / gitops_team_yaml_path
-            self._update_team_yaml(
-                team_yaml_path,
+            # Update fleet YAML file to reference the package
+            self.output(f"Updating fleet YAML: {gitops_fleet_yaml_path}")
+            fleet_yaml_path = Path(temp_dir) / gitops_fleet_yaml_path
+            self._update_fleet_yaml(
+                fleet_yaml_path,
                 package_yaml_path,
                 software_title,
                 self_service,
-                automatic_install,
+                setup_experience,
                 labels_include_any,
                 labels_exclude_any,
                 categories,
+                labels_include_all=labels_include_all,
             )
+
+            # Create the install policy if automatic_install is on. Fleet's
+            # GitOps package format has no automatic_install key: a policy with
+            # install_software is how GitOps installs software that's missing.
+            install_policy_yaml_path = None
+            if automatic_install:
+                self.output(
+                    "Automatic install enabled - creating install policy YAML..."
+                )
+                try:
+                    install_policy_yaml_path = self._create_install_policy_gitops(
+                        temp_dir,
+                        gitops_policies_dir,
+                        software_title,
+                        pkg_path,
+                        hash_sha256,
+                    )
+                    if install_policy_yaml_path:
+                        self._add_policy_to_fleet_yaml(
+                            fleet_yaml_path,
+                            f"../{install_policy_yaml_path}",
+                            software_title,
+                            kind="install policy",
+                        )
+                except Exception as e:
+                    self.output(
+                        f"Warning: Failed to create install policy YAML: {e}. "
+                        "Package upload succeeded, but policy creation failed."
+                    )
 
             # Create auto-update policy if enabled
             policy_yaml_path = None
@@ -1351,15 +1892,15 @@ class FleetImporter(Processor):
                         pkg_path,
                         hash_sha256,
                     )
-                    # Wire the policy into the same team YAML that references
+                    # Wire the policy into the same fleet YAML that references
                     # the package. Fleet only honors the install_software
-                    # automation when the policy lives in the same team/fleet
+                    # automation when the policy lives in the same fleet
                     # that defines the software. policy_yaml_path is relative to
                     # the repo root (e.g., platforms/macos/policies/chrome.yml);
-                    # the team YAML references it relative to itself (../...),
+                    # the fleet YAML references it relative to itself (../...),
                     # matching the convention used for package references.
-                    self._add_policy_to_team_yaml(
-                        team_yaml_path,
+                    self._add_policy_to_fleet_yaml(
+                        fleet_yaml_path,
                         f"../{policy_yaml_path}",
                         software_title,
                     )
@@ -1378,10 +1919,11 @@ class FleetImporter(Processor):
                 software_title,
                 version,
                 package_yaml_path,
-                team_yaml_path,
+                fleet_yaml_path,
                 icon_repo_path,
                 policy_yaml_path,
                 script_repo_paths,
+                install_policy_yaml_path,
             )
             self.env["git_branch"] = branch_name
 
@@ -2534,14 +3076,9 @@ class FleetImporter(Processor):
         """
         try:
             if not yaml_path.exists():
-                # Return empty structure if file doesn't exist
-                return {"software": []}
+                return {}
             with open(yaml_path, "r") as f:
-                data = yaml.safe_load(f) or {}
-                # Ensure software array exists
-                if "software" not in data:
-                    data["software"] = []
-                return data
+                return yaml.safe_load(f) or {}
         except (yaml.YAMLError, IOError) as e:
             raise ProcessorError(f"Failed to read YAML file {yaml_path}: {e}")
 
@@ -2597,7 +3134,7 @@ class FleetImporter(Processor):
 
         Returns:
             Tuple of (package_yaml_relative_path, script_repo_paths):
-              - package_yaml_relative_path is the path from the team YAML to the
+              - package_yaml_relative_path is the path from the fleet YAML to the
                 created package YAML (e.g. ../platforms/macos/software/chrome.yml).
               - script_repo_paths is a list of repo-root-relative paths for any
                 script/query files written alongside the package YAML, so the
@@ -2649,8 +3186,8 @@ class FleetImporter(Processor):
         # Package YAML is a list with single entry
         self._write_yaml(package_path, [package_entry])
 
-        # Return relative path from team YAML to package YAML.
-        # E.g. if team YAML is fleets/team-name.yml and package is
+        # Return relative path from fleet YAML to package YAML.
+        # E.g. if fleet YAML is fleets/fleet-name.yml and package is
         # platforms/macos/software/chrome.yml, the relative path is
         # ../platforms/macos/software/chrome.yml
         return f"../{software_dir}/{package_filename}", script_repo_paths
@@ -2708,38 +3245,44 @@ class FleetImporter(Processor):
         ).as_posix()
         return repo_relative_path, yaml_relative_path
 
-    def _update_team_yaml(
+    def _update_fleet_yaml(
         self,
-        team_yaml_path: Path,
+        fleet_yaml_path: Path,
         package_yaml_relative_path: str,
         software_title: str,
         self_service: bool,
-        automatic_install: bool,
+        setup_experience: bool,
         labels_include_any: list,
         labels_exclude_any: list,
         categories: list,
+        labels_include_all: list | None = None,
     ):
-        """Update team YAML file to include software package reference.
+        """Update fleet YAML file to include software package reference.
 
         Args:
-            team_yaml_path: Path to team YAML file
+            fleet_yaml_path: Path to fleet YAML file
             package_yaml_relative_path: Relative path to package YAML
             software_title: Software title (for logging)
             self_service: Self-service flag
-            automatic_install: Automatic install flag (setup_experience in Fleet)
+            setup_experience: Install during Fleet's setup experience. Only
+                written when True: an existing setup_experience key is left as
+                it is, so turning this off never removes one set by hand or by
+                an older FleetImporter.
             labels_include_any: Include labels
             labels_exclude_any: Exclude labels
+            labels_include_all: Labels a host must all have
             categories: List of category names for grouping software
 
         Raises:
             ProcessorError: If YAML update fails
         """
-        data = self._read_yaml(team_yaml_path)
+        data = self._read_yaml(fleet_yaml_path)
 
-        # Ensure software section exists
-        if "software" not in data:
+        # Ensure the software section exists. A bare `software:` or
+        # `packages:` key parses as None.
+        if data.get("software") is None:
             data["software"] = {}
-        if "packages" not in data["software"]:
+        if data["software"].get("packages") is None:
             data["software"]["packages"] = []
 
         packages_list = data["software"]["packages"]
@@ -2760,48 +3303,58 @@ class FleetImporter(Processor):
         # Add optional fields according to Fleet docs
         if categories:
             new_entry["categories"] = categories
-        if automatic_install:
+        if setup_experience:
             new_entry["setup_experience"] = True
         if labels_include_any:
             new_entry["labels_include_any"] = labels_include_any
         if labels_exclude_any:
             new_entry["labels_exclude_any"] = labels_exclude_any
+        if labels_include_all:
+            new_entry["labels_include_all"] = labels_include_all
 
         if existing_entry:
+            # Fleet allows only one kind of label list. When the recipe sets
+            # one, drop the others so a switch doesn't leave two behind.
+            if any(key in new_entry for key in LABEL_KEYS):
+                for key in LABEL_KEYS:
+                    if key not in new_entry:
+                        existing_entry.pop(key, None)
             # Update existing entry
-            self.output(f"Updating existing team entry for {software_title}")
+            self.output(f"Updating existing fleet entry for {software_title}")
             existing_entry.update(new_entry)
         else:
             # Add new entry
-            self.output(f"Adding new team entry for {software_title}")
+            self.output(f"Adding new fleet entry for {software_title}")
             packages_list.append(new_entry)
 
         data["software"]["packages"] = packages_list
-        self._write_yaml(team_yaml_path, data)
+        self._write_yaml(fleet_yaml_path, data)
 
-    def _add_policy_to_team_yaml(
+    def _add_policy_to_fleet_yaml(
         self,
-        team_yaml_path: Path,
+        fleet_yaml_path: Path,
         policy_yaml_relative_path: str,
         software_title: str,
+        kind: str = "auto-update policy",
     ):
-        """Add an auto-update policy reference to the team/fleet YAML.
+        """Add a policy reference to the fleet YAML.
 
         Fleet only honors the `install_software` policy automation when the
-        policy is defined in the same team/fleet that defines the software
-        package. This wires the generated policy file into the same team YAML
+        policy is defined in the same fleet that defines the software
+        package. This wires the generated policy file into the same fleet YAML
         that references the package.
 
         Args:
-            team_yaml_path: Path to team YAML file
+            fleet_yaml_path: Path to fleet YAML file
             policy_yaml_relative_path: Path to the policy YAML relative to the
-                team YAML (e.g., ../platforms/macos/policies/chrome.yml)
+                fleet YAML (e.g., ../platforms/macos/policies/chrome.yml)
             software_title: Software title (for logging)
+            kind: What the policy is (for logging)
 
         Raises:
             ProcessorError: If YAML update fails
         """
-        data = self._read_yaml(team_yaml_path)
+        data = self._read_yaml(fleet_yaml_path)
 
         # Ensure policies section exists and is a list. Fleet parses a
         # `path:`-referenced policies block as a list of references.
@@ -2818,14 +3371,14 @@ class FleetImporter(Processor):
                 and entry.get("path") == policy_yaml_relative_path
             ):
                 self.output(
-                    f"Team YAML already references auto-update policy for {software_title}"
+                    f"Fleet YAML already references {kind} for {software_title}"
                 )
                 return
 
-        self.output(f"Adding auto-update policy reference for {software_title}")
+        self.output(f"Adding {kind} reference for {software_title}")
         policies_list.append({"path": policy_yaml_relative_path})
         data["policies"] = policies_list
-        self._write_yaml(team_yaml_path, data)
+        self._write_yaml(fleet_yaml_path, data)
 
     def _commit_and_push(
         self,
@@ -2834,10 +3387,11 @@ class FleetImporter(Processor):
         software_title: str,
         version: str,
         package_yaml_path: str,
-        team_yaml_path: str,
+        fleet_yaml_path: str,
         icon_path: str = None,
         policy_yaml_path: str = None,
         script_paths: list = None,
+        install_policy_yaml_path: str = None,
     ):
         """Create Git branch, commit changes, and push to remote.
 
@@ -2847,7 +3401,7 @@ class FleetImporter(Processor):
             software_title: Software title for commit message
             version: Software version for commit message
             package_yaml_path: Relative path to package YAML file
-            team_yaml_path: Relative path to team YAML file
+            fleet_yaml_path: Relative path to fleet YAML file
             icon_path: Optional repo-root-relative path to the icon file
                 (e.g., platforms/all/icons/chrome.png)
             policy_yaml_path: Optional repo-root-relative path to the policy YAML
@@ -2855,6 +3409,8 @@ class FleetImporter(Processor):
             script_paths: Optional list of repo-root-relative paths to script/
                 query files referenced by the package YAML (e.g.,
                 platforms/macos/scripts/chrome-postinstall.sh)
+            install_policy_yaml_path: Optional repo-root-relative path to the
+                install policy YAML (written when automatic_install is on)
 
         Raises:
             ProcessorError: If Git operations fail
@@ -2880,12 +3436,12 @@ class FleetImporter(Processor):
 
             # Stage YAML files and icon (all paths relative to the repo root).
             # package_yaml_path is like ../platforms/macos/software/chrome.yml
-            # (relative to the team YAML); strip the leading ../ to get a
-            # repo-root-relative path. team_yaml_path is an absolute Path.
+            # (relative to the fleet YAML); strip the leading ../ to get a
+            # repo-root-relative path. fleet_yaml_path is an absolute Path.
             pkg_file = package_yaml_path.replace("../", "")
-            team_file = str(team_yaml_path.relative_to(repo_dir))
+            fleet_file = str(fleet_yaml_path.relative_to(repo_dir))
 
-            files_to_add = [pkg_file, team_file]
+            files_to_add = [pkg_file, fleet_file]
 
             # Add icon file if provided (already repo-root-relative)
             if icon_path:
@@ -2894,6 +3450,8 @@ class FleetImporter(Processor):
             # Add policy file if provided (already repo-root-relative)
             if policy_yaml_path:
                 files_to_add.append(policy_yaml_path)
+            if install_policy_yaml_path:
+                files_to_add.append(install_policy_yaml_path)
 
             # Add script/query files if provided (already repo-root-relative)
             if script_paths:
@@ -3193,7 +3751,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         self,
         fleet_api_base: str,
         fleet_token: str,
-        team_id: int,
+        fleet_id: int,
         software_title: str,
         version: str,
         pkg_path: Path,
@@ -3220,7 +3778,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             hash_url = (
                 f"{fleet_api_base}/api/v1/fleet/software/titles"
                 f"?available_for_install=true"
-                f"&team_id={team_id}"
+                f"&{self._fleet_id_param}={fleet_id}"
                 f"&hash_sha256={urllib.parse.quote(hash_sha256)}"
             )
             req = urllib.request.Request(hash_url, headers=headers)
@@ -3229,7 +3787,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             ) as resp:
                 if resp.getcode() == 200:
                     data = json.loads(resp.read().decode())
-                    titles = data.get("software_titles", [])
+                    titles = data.get("software_titles") or []
                     if titles:
                         title = titles[0]
                         title_id = title.get("id")
@@ -3256,7 +3814,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             name_url = (
                 f"{fleet_api_base}/api/v1/fleet/software/titles"
                 f"?available_for_install=true"
-                f"&team_id={team_id}"
+                f"&{self._fleet_id_param}={fleet_id}"
                 f"&package_name={urllib.parse.quote(package_name)}"
             )
             req = urllib.request.Request(name_url, headers=headers)
@@ -3265,7 +3823,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             ) as resp:
                 if resp.getcode() == 200:
                     data = json.loads(resp.read().decode())
-                    titles = data.get("software_titles", [])
+                    titles = data.get("software_titles") or []
                     if titles:
                         title = titles[0]
                         title_id = title.get("id")
@@ -3292,8 +3850,12 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         """Query Fleet API to get the server version.
 
         Returns the semantic version string (e.g., "4.74.0").
-        If the query fails, defaults to "4.74.0" (minimum supported) assuming a modern deployment.
+        Snapshot builds (0.0.0-SNAPSHOT) return FLEET_SNAPSHOT_VERSION.
+        If the query fails, defaults to FLEET_MINIMUM_VERSION and prints a
+        warning, because the version picks the API routes and a Fleet 5
+        server given Fleet 4 routes rejects them.
         """
+        reason = "no version in response"
         try:
             url = f"{fleet_api_base}/api/v1/fleet/version"
             headers = {
@@ -3313,25 +3875,39 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
                         # Extract just the semantic version part
                         base_version = version.split("-")[0]
                         # If version is 0.0.0, it's a snapshot/development build
-                        # Treat it as meeting minimum version requirements
+                        # from Fleet's main branch; treat it as Fleet 5. Old
+                        # snapshots built before Fleet 5 get the wrong routes.
                         if base_version == "0.0.0":
                             self.output(
                                 f"Detected Fleet snapshot build: {version}. "
-                                "Assuming compatibility with minimum version requirements."
+                                f"Assuming Fleet {FLEET_SNAPSHOT_VERSION} API compatibility. "
+                                "Snapshot builds from before Fleet 5 aren't "
+                                "supported; if requests fail with HTTP 404 or "
+                                "410, upgrade the server or run a release build."
                             )
-                            return FLEET_MINIMUM_VERSION
+                            return FLEET_SNAPSHOT_VERSION
                         return base_version
+                else:
+                    reason = f"HTTP {resp.getcode()}"
 
         except (
             urllib.error.HTTPError,
             urllib.error.URLError,
             json.JSONDecodeError,
             KeyError,
-        ):
-            # If we can't get the version, assume minimum supported version for modern deployments
-            pass
+            # A timeout while reading the response isn't wrapped in URLError.
+            # socket.timeout is TimeoutError from Python 3.10, but not on 3.9.
+            TimeoutError,
+            socket.timeout,
+        ) as e:
+            reason = str(e) or type(e).__name__
 
-        # Default to minimum supported version if query fails (assume modern Fleet deployment)
+        self.output(
+            f"Warning: Could not determine Fleet server version ({reason}). "
+            f"Assuming Fleet {FLEET_MINIMUM_VERSION} and using Fleet 4 API routes. "
+            "If the server runs Fleet 5, the requests that follow will fail "
+            "(usually HTTP 422)."
+        )
         return FLEET_MINIMUM_VERSION
 
     def _fleet_upload_package(
@@ -3341,7 +3917,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         pkg_path: Path,
         software_title: str,
         version: str,
-        team_id: int,
+        fleet_id: int,
         self_service: bool,
         automatic_install: bool,
         labels_include_any: list[str],
@@ -3352,14 +3928,14 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         post_install_script: str,
         categories: list[str],
         display_name: str = "",
+        labels_include_all: list[str] | None = None,
     ) -> dict:
         url = f"{base_url}/api/v1/fleet/software/package"
         self.output(f"Uploading file to Fleet: {pkg_path}")
-        # API rules: only one of include/exclude
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified."
-            )
+        labels_include_all = labels_include_all or []
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         boundary = "----FleetUploadBoundary" + hashlib.sha1(os.urandom(16)).hexdigest()
         body = io.BytesIO()
@@ -3382,7 +3958,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
                 shutil.copyfileobj(f, body)
             body.write(b"\r\n")
 
-        write_field("team_id", str(team_id))
+        write_field(self._fleet_id_param, str(fleet_id))
         write_field("self_service", json.dumps(bool(self_service)).lower())
         # Note: display_name is NOT supported by POST /api/v1/fleet/software/package
         # It must be set via PATCH /api/v1/fleet/software/titles/:id/package after upload
@@ -3401,6 +3977,8 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             write_field("labels_include_any", label)
         for label in labels_exclude_any:
             write_field("labels_exclude_any", label)
+        for label in labels_include_all:
+            write_field("labels_include_all", label)
         for category in categories:
             write_field("categories", category)
 
@@ -3430,7 +4008,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
                 #   "Couldn't add software. google-chrome-stable already has an
                 #    installer available for the Workstations fleet."
                 #   SoftwareInstaller "google-chrome-stable" already exists with
-                #    fleet "Team 1".
+                #    fleet "Fleet 1".
                 error_body = e.read().decode(errors="replace")
                 self.output(
                     f"Package already exists in Fleet (409 Conflict): {error_body}"
@@ -3468,7 +4046,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         return json.loads(resp_body or b"{}")
 
     def _find_software_title_id_by_name(
-        self, fleet_api_base: str, fleet_token: str, team_id: int, title_name: str
+        self, fleet_api_base: str, fleet_token: str, fleet_id: int, title_name: str
     ) -> int | None:
         """Look up a software title's ID by its exact Fleet-reported name.
 
@@ -3485,7 +4063,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         }
         url = (
             f"{fleet_api_base}/api/v1/fleet/software/titles"
-            f"?team_id={team_id}"
+            f"?{self._fleet_id_param}={fleet_id}"
             f"&query={urllib.parse.quote(title_name)}"
             f"&available_for_install=true"
         )
@@ -3496,7 +4074,7 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             ) as resp:
                 if resp.getcode() == 200:
                     data = json.loads(resp.read().decode())
-                    for title in data.get("software_titles", []):
+                    for title in data.get("software_titles") or []:
                         if title.get("name") == title_name:
                             return title.get("id")
         except (
@@ -3510,13 +4088,332 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             )
         return None
 
+    def _get_title_packages(
+        self, fleet_api_base: str, fleet_token: str, fleet_id: int, title_id: int
+    ) -> list[dict] | None:
+        """Return a title's packages, first-added first.
+
+        Returns None if the server doesn't list packages (before Fleet 4.90, when
+        a title could only hold one) or the lookup fails.
+        """
+        url = (
+            f"{fleet_api_base}/api/v1/fleet/software/titles/{title_id}"
+            f"?{self._fleet_id_param}={fleet_id}"
+        )
+        headers = {
+            "Authorization": f"Bearer {fleet_token}",
+            "Accept": "application/json",
+        }
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with urllib.request.urlopen(
+                req, timeout=FLEET_VERSION_TIMEOUT, context=self._get_ssl_context()
+            ) as resp:
+                data = json.loads(resp.read().decode())
+        except (
+            urllib.error.HTTPError,
+            urllib.error.URLError,
+            json.JSONDecodeError,
+        ) as e:
+            self.output(f"Warning: Could not list packages for title {title_id}: {e}")
+            return None
+        title = data.get("software_title") or {}
+        if "packages" not in title:
+            return None
+        return title["packages"] or []
+
+    @staticmethod
+    def _match_package_id(
+        packages: list[dict] | None, hash_sha256: str, package_name: str
+    ) -> int | None:
+        """Return the ID of the package with this hash, or else this filename."""
+        for key, value in (("hash_sha256", hash_sha256), ("name", package_name)):
+            for package in packages or []:
+                if package.get(key) == value:
+                    return package.get("installer_id")
+        return None
+
+    @staticmethod
+    def _check_label_scope(labels_include_any, labels_exclude_any, labels_include_all):
+        """Fleet scopes a package with only one kind of label list."""
+        if (
+            sum(
+                bool(x)
+                for x in (labels_include_any, labels_exclude_any, labels_include_all)
+            )
+            > 1
+        ):
+            raise ProcessorError(
+                "Only one of labels_include_any, labels_exclude_any or "
+                "labels_include_all may be specified."
+            )
+
+    @staticmethod
+    def _supports_labels_include_all(fleet_version: str) -> bool:
+        """Whether this Fleet version accepts labels_include_all for packages."""
+        try:
+            major, minor = (int(x) for x in fleet_version.split("-")[0].split(".")[:2])
+        except ValueError:
+            return False
+        return (major, minor) >= FLEET_LABELS_INCLUDE_ALL_VERSION
+
+    @staticmethod
+    def _package_labels(package: dict) -> tuple[set, set, set]:
+        """Return a package's include-any, exclude-any and include-all labels."""
+        include_any, exclude_any, include_all = (
+            {label.get("name") for label in package.get(key) or []}
+            for key in (
+                "labels_include_any",
+                "labels_exclude_any",
+                "labels_include_all",
+            )
+        )
+        return include_any, exclude_any, include_all
+
+    @staticmethod
+    def _category_key(name: str) -> str:
+        """Compare category names the way Fleet does.
+
+        Fleet ignores case and Unicode variation selectors (U+FE00-U+FE0F), so
+        "🖥️ Productivity" and "🖥 productivity" are the same category.
+        """
+        return "".join(
+            c for c in str(name) if not 0xFE00 <= ord(c) <= 0xFE0F
+        ).casefold()
+
+    def _warn_about_dropped_categories(
+        self,
+        software_title: str,
+        title_id: int,
+        requested: list[str],
+        software_package: dict,
+    ):
+        """Warn about categories Fleet didn't save.
+
+        Fleet silently drops a category name it can't match to a category in
+        the package's fleet: for example one an admin renamed or deleted, or a
+        built-in one that older Fleet versions don't have. The response to an
+        upload or edit lists the categories Fleet actually saved.
+
+        Sets fleet_importer_category_warning_summary_result, so the warning
+        also shows in AutoPkg's run summary.
+        """
+        if not requested or "categories" not in (software_package or {}):
+            return
+        saved = software_package.get("categories") or []
+        saved_keys = {self._category_key(name) for name in saved}
+
+        def kept(name):
+            # Fleet maps the old plain names to its emoji ones by exact name.
+            candidates = (name, LEGACY_CATEGORY_NAMES.get(name, name))
+            return any(self._category_key(c) in saved_keys for c in candidates)
+
+        missing = [name for name in dict.fromkeys(requested) if not kept(name)]
+        if not missing:
+            return
+
+        missing_text = ", ".join(missing)
+        saved_text = ", ".join(saved) if saved else "none"
+        self.output(
+            f"Warning: {software_title} (title ID {title_id}): Fleet has no "
+            f"category named {missing_text} in this fleet, so it didn't save "
+            f"it. Saved categories: {saved_text}. Add the category in Fleet or "
+            "change the name in your override."
+        )
+        # AutoPkg measures every value with len(), so they must all be strings.
+        self.env["fleet_importer_category_warning_summary_result"] = {
+            "summary_text": "The following software titles have categories Fleet didn't save:",
+            "report_fields": ["name", "title_id", "missing", "saved"],
+            "data": {
+                "name": software_title,
+                "title_id": str(title_id),
+                "missing": missing_text,
+                "saved": saved_text,
+            },
+        }
+
+    def _warn_about_other_packages(
+        self,
+        software_title: str,
+        title_id: int,
+        packages: list[dict] | None,
+        package_id: int | None,
+        uploaded_as_new: bool = False,
+    ):
+        """Warn if the title has packages the admin may need to delete.
+
+        Packages with the same labels as the current one are leftovers, so warn on
+        every run until they're gone. Packages with other labels may be deliberate
+        variants, so only mention them when a new package was added next to them.
+
+        Sets fleet_importer_warning_summary_result, so the warning also shows in
+        AutoPkg's run summary. FleetImporter never deletes packages itself.
+        """
+        current = next(
+            (p for p in packages or [] if p.get("installer_id") == package_id), None
+        )
+        if not current:
+            return
+        others = [
+            p
+            for p in packages
+            if p is not current and not p.get("fleet_maintained_app_id")
+        ]
+        leftovers = [
+            p
+            for p in others
+            if self._package_labels(p) == self._package_labels(current)
+        ]
+        if leftovers:
+            others = leftovers
+            action = "Delete these other packages if you don't need them"
+        elif others and uploaded_as_new:
+            action = "If you changed this recipe's labels, delete these packages"
+        else:
+            return
+
+        listed = ", ".join(
+            f"{p.get('name')} (version {p.get('version')}, ID {p.get('installer_id')})"
+            for p in others
+        )
+        self.output(
+            f"Warning: {software_title} (title ID {title_id}): {action}: {listed}"
+        )
+        # AutoPkg measures every value with len(), so they must all be strings.
+        self.env["fleet_importer_warning_summary_result"] = {
+            "summary_text": "The following software titles have packages to review in Fleet:",
+            "report_fields": ["name", "title_id", "action", "packages"],
+            "data": {
+                "name": software_title,
+                "title_id": str(title_id),
+                "action": action,
+                "packages": listed,
+            },
+        }
+
+    def _find_package_to_replace(
+        self,
+        fleet_api_base: str,
+        fleet_token: str,
+        fleet_id: int,
+        software_title: str,
+        display_name: str,
+        pkg_path: Path,
+        labels_include_any: list[str],
+        labels_exclude_any: list[str],
+        labels_include_all: list[str] | None = None,
+    ) -> dict | None:
+        """Find the package a new version supersedes on Fleet 4.90+.
+
+        The title is matched by bundle identifier, then by exact name. Only a
+        package with the same label targeting as the recipe is replaced: packages
+        with other labels are separate variants (e.g. Intel and Apple silicon).
+
+        Returns title_id, title_name and installer_id, or None if there's nothing
+        to replace or the server only allows one package per title. In that case
+        the upload either creates the package or returns 409, which
+        _upload_new_package() handles.
+        """
+        title = self._find_title_with_packages(
+            fleet_api_base,
+            fleet_token,
+            fleet_id,
+            software_title,
+            display_name,
+            pkg_path,
+        )
+        if not title:
+            return None
+
+        packages = self._get_title_packages(
+            fleet_api_base, fleet_token, fleet_id, title["id"]
+        )
+        # Fleet-maintained apps can't have their package replaced.
+        packages = [p for p in packages or [] if not p.get("fleet_maintained_app_id")]
+        if not packages:
+            return None
+
+        recipe_labels = (
+            set(labels_include_any),
+            set(labels_exclude_any),
+            set(labels_include_all or []),
+        )
+        matches = [p for p in packages if self._package_labels(p) == recipe_labels]
+        if not matches:
+            self.output(
+                f"Software title '{title.get('name')}' (ID: {title['id']}) has "
+                "packages, but none with this recipe's labels. Adding this one as "
+                "a separate package."
+            )
+            return None
+
+        # Fleet installs the first-added package a host is in scope for, so that's
+        # the one that has to hold the new version.
+        return {
+            "title_id": title["id"],
+            "title_name": title.get("name"),
+            "installer_id": matches[0]["installer_id"],
+        }
+
+    def _find_title_with_packages(
+        self,
+        fleet_api_base: str,
+        fleet_token: str,
+        fleet_id: int,
+        software_title: str,
+        display_name: str,
+        pkg_path: Path,
+    ) -> dict | None:
+        """Find the title for this software, if the server lists its packages."""
+        bundle_id = self._extract_bundle_id_from_pkg(pkg_path)
+        names = {software_title, display_name}
+
+        def matches_name(title: dict) -> bool:
+            return title.get("name") in names or title.get("display_name") in names
+
+        searches = []
+        if bundle_id:
+            searches.append(
+                (bundle_id, lambda t: t.get("bundle_identifier") == bundle_id)
+            )
+        searches.extend((name, matches_name) for name in sorted(names))
+
+        headers = {
+            "Authorization": f"Bearer {fleet_token}",
+            "Accept": "application/json",
+        }
+        for query, is_match in searches:
+            url = (
+                f"{fleet_api_base}/api/v1/fleet/software/titles"
+                f"?{self._fleet_id_param}={fleet_id}"
+                f"&query={urllib.parse.quote(query)}"
+                f"&available_for_install=true"
+            )
+            try:
+                req = urllib.request.Request(url, headers=headers)
+                with urllib.request.urlopen(
+                    req, timeout=FLEET_VERSION_TIMEOUT, context=self._get_ssl_context()
+                ) as resp:
+                    data = json.loads(resp.read().decode())
+            except (
+                urllib.error.HTTPError,
+                urllib.error.URLError,
+                json.JSONDecodeError,
+            ) as e:
+                self.output(f"Warning: Could not search titles for '{query}': {e}")
+                continue
+            for title in data.get("software_titles") or []:
+                if title.get("packages") and is_match(title):
+                    return title
+        return None
+
     def _fleet_update_package_installer(
         self,
         base_url: str,
         token: str,
         title_id: int,
         pkg_path: Path,
-        team_id: int,
+        fleet_id: int,
         self_service: bool,
         labels_include_any: list[str],
         labels_exclude_any: list[str],
@@ -3526,23 +4423,28 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         post_install_script: str,
         categories: list[str],
         display_name: str = "",
+        installer_id: int | None = None,
+        labels_include_all: list[str] | None = None,
     ) -> dict | None:
         """Replace/version the installer of an existing software title.
 
-        Unlike POST /software/package (create-only, 409s if the title already
-        has an installer), PATCH .../software/titles/:id/package updates it -
+        Unlike POST /software/package (which adds a package, or returns 409 before
+        Fleet 4.90 if the title already has one), PATCH .../software/titles/:id/package updates it -
         this is how a new AutoPkg-built version reaches Fleet when the title
         already has a package, whether from a prior AutoPkg run or a manual
         upload in the UI. Returns a dict with title_id/installer_id/hash_sha256
-        on success, or None on failure (caller falls back to a graceful skip).
+        on success, {"different_software": True} if Fleet says the package isn't
+        this title's software, or None on any other failure (caller falls back to
+        a graceful skip). installer_id picks the package to replace; Fleet 4.90+
+        requires it when the title has more than one.
         """
         url = f"{base_url}/api/v1/fleet/software/titles/{title_id}/package"
         self.output(f"Uploading replacement package to Fleet: {pkg_path}")
 
-        if labels_include_any and labels_exclude_any:
-            raise ProcessorError(
-                "Only one of labels_include_any or labels_exclude_any may be specified."
-            )
+        labels_include_all = labels_include_all or []
+        self._check_label_scope(
+            labels_include_any, labels_exclude_any, labels_include_all
+        )
 
         boundary = (
             "----FleetReplaceInstallerBoundary"
@@ -3568,7 +4470,9 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
                 shutil.copyfileobj(f, body)
             body.write(b"\r\n")
 
-        write_field("team_id", str(team_id))
+        write_field(self._fleet_id_param, str(fleet_id))
+        if installer_id:
+            write_field("installer_id", str(installer_id))
         write_field("self_service", json.dumps(bool(self_service)).lower())
         if install_script:
             write_field("install_script", install_script)
@@ -3585,6 +4489,8 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             write_field("labels_include_any", label)
         for label in labels_exclude_any:
             write_field("labels_exclude_any", label)
+        for label in labels_include_all:
+            write_field("labels_include_all", label)
         for category in categories:
             write_field("categories", category)
 
@@ -3610,6 +4516,8 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
                 f"Warning: Failed to replace installer for title ID {title_id}: "
                 f"{e.code} {error_body}"
             )
+            if e.code == 400 and "is for different software" in error_body:
+                return {"different_software": True}
             return None
         except urllib.error.URLError as e:
             self.output(
@@ -3626,14 +4534,18 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
 
         data = json.loads(resp_body or b"{}")
         installer = data.get("software_installer", {})
-        return {
+        result = {
             "title_id": installer.get("title_id"),
             "installer_id": installer.get("installer_id"),
             "hash_sha256": installer.get("hash_sha256"),
         }
+        # The categories Fleet saved, for _warn_about_dropped_categories.
+        if "categories" in installer:
+            result["categories"] = installer["categories"]
+        return result
 
     def _fleet_upload_icon(
-        self, base_url: str, token: str, title_id: int, team_id: int, icon_path: Path
+        self, base_url: str, token: str, title_id: int, fleet_id: int, icon_path: Path
     ) -> None:
         """
         Upload a software icon to Fleet with retry logic for race condition errors.
@@ -3647,11 +4559,12 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             base_url: Fleet base URL
             token: Fleet API token
             title_id: Software title ID from package upload
-            team_id: Team ID for the icon
+            fleet_id: Fleet ID for the icon
             icon_path: Path to PNG icon file (square, 120x120 to 1024x1024 px)
         """
         url = (
-            f"{base_url}/api/v1/fleet/software/titles/{title_id}/icon?team_id={team_id}"
+            f"{base_url}/api/v1/fleet/software/titles/{title_id}/icon"
+            f"?{self._fleet_id_param}={fleet_id}"
         )
         self.output(f"Uploading icon to Fleet: {icon_path}")
 
@@ -3748,7 +4661,13 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
         )
 
     def _fleet_update_display_name(
-        self, base_url: str, token: str, title_id: int, team_id: int, display_name: str
+        self,
+        base_url: str,
+        token: str,
+        title_id: int,
+        fleet_id: int,
+        display_name: str,
+        installer_id: int | None = None,
     ) -> None:
         """
         Update the display name for a software title in Fleet.
@@ -3762,8 +4681,10 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             base_url: Fleet base URL
             token: Fleet API token
             title_id: Software title ID from package upload
-            team_id: Team ID for the software
+            fleet_id: Fleet ID for the software
             display_name: Human-readable display name (e.g., "Claude" instead of "Claude Helper (Renderer)")
+            installer_id: Package to send the edit through. Fleet 4.90+ requires
+                it when the title has more than one package.
         """
         if not display_name or not display_name.strip():
             return  # Nothing to update
@@ -3786,7 +4707,9 @@ This PR was automatically generated by the FleetImporter AutoPkg processor.
             body.write(str(value).encode())
             body.write(b"\r\n")
 
-        write_field("team_id", str(team_id))
+        write_field(self._fleet_id_param, str(fleet_id))
+        if installer_id:
+            write_field("installer_id", str(installer_id))
         write_field("display_name", display_name)
         body.write(f"--{boundary}--\r\n".encode())
 

@@ -50,7 +50,7 @@ Always reference these instructions first and fallback to search or bash command
 - For Direct Mode (Fleet API):
   - `export FLEET_API_BASE="https://fleet.example.com"`
   - `export FLEET_API_TOKEN="your-fleet-api-token"`
-  - `export FLEET_TEAM_ID="1"`
+  - `export FLEET_ID="1"`
 - For GitOps Mode (S3/GitHub):
   - `export AWS_S3_BUCKET="your-fleet-packages-bucket"`
   - `export AWS_CLOUDFRONT_DOMAIN="d1234567890abc.cloudfront.net"`
@@ -60,7 +60,7 @@ Always reference these instructions first and fallback to search or bash command
   - `export FLEET_GITOPS_SCRIPTS_DIR="platforms/macos/scripts"`
   - `export FLEET_GITOPS_ICONS_DIR="platforms/all/icons"`
   - `export FLEET_GITOPS_POLICIES_DIR="platforms/macos/policies"`
-  - `export FLEET_GITOPS_TEAM_YAML_PATH="fleets/workstations.yml"`
+  - `export FLEET_GITOPS_FLEET_YAML_PATH="fleets/workstations.yml"`
 - Set `GIT_TERMINAL_PROMPT=0` to prevent interactive Git authentication prompts
 
 ### Testing and Validation
@@ -226,7 +226,7 @@ Process:
     version: "%version%"
     fleet_api_base: "%FLEET_API_BASE%"
     fleet_api_token: "%FLEET_API_TOKEN%"
-    team_id: "%FLEET_TEAM_ID%"
+    # The fleet ID comes from FLEET_ID.
     self_service: true
     # No icon parameter - will auto-extract from package
   Processor: com.github.fleet.FleetImporter/FleetImporter
@@ -241,7 +241,6 @@ Process:
     version: "%version%"
     fleet_api_base: "%FLEET_API_BASE%"
     fleet_api_token: "%FLEET_API_TOKEN%"
-    team_id: "%FLEET_TEAM_ID%"
     self_service: true
     icon: CustomIcon.png  # Use custom icon instead of auto-extraction
   Processor: com.github.fleet.FleetImporter/FleetImporter
@@ -264,7 +263,8 @@ Process:
   - Adjust other optional variables as needed
 - Set mode-specific defaults:
   - `GITOPS_MODE`: Set to `false` for direct mode by default
-  - `FLEET_GITOPS_SOFTWARE_DIR`, `FLEET_GITOPS_SCRIPTS_DIR`, `FLEET_GITOPS_ICONS_DIR`, `FLEET_GITOPS_POLICIES_DIR`, and `FLEET_GITOPS_TEAM_YAML_PATH`: Keep defaults unless you have specific requirements
+  - `FLEET_GITOPS_SOFTWARE_DIR`, `FLEET_GITOPS_SCRIPTS_DIR`, `FLEET_GITOPS_ICONS_DIR`, and `FLEET_GITOPS_POLICIES_DIR`: Keep defaults unless you have specific requirements
+  - Don't set `FLEET_ID` or `FLEET_GITOPS_FLEET_YAML_PATH` (or the old `FLEET_TEAM_ID` and `FLEET_GITOPS_TEAM_YAML_PATH`) in recipes: FleetImporter reads them from AutoPkg preferences and overrides
 - **Update PARENT_RECIPE_DEPENDENCIES.md**: If the recipe uses a parent from a repository not already listed in PARENT_RECIPE_DEPENDENCIES.md, add it to the documentation
   - Check the parent recipe's repository using `autopkg info <parent-recipe-id>`
   - Trace the full dependency chain (pkg recipes often depend on download recipes from other repos)
@@ -339,11 +339,11 @@ Process:
 ### Fleet Integration
 - Uploads .pkg files to Fleet software management
 - Creates software YAML configurations
-- Manages team-based software deployment
+- Manages per-fleet software deployment
 
 ### GitOps Workflow
 - Creates feature branches for software updates
-- Updates team YAML configurations
+- Updates fleet YAML configurations
 - Opens pull requests for review
 - Maintains idempotent operations
 
@@ -391,7 +391,7 @@ nothing to commit, working tree clean
 ```
 export FLEET_API_BASE="https://fleet.example.com"
 export FLEET_API_TOKEN="your-fleet-token"
-export FLEET_TEAM_ID="1"
+export FLEET_ID="1"
 export FLEET_GITOPS_GITHUB_TOKEN="your-github-token"
 export AWS_S3_BUCKET="your-fleet-packages-bucket"
 export AWS_CLOUDFRONT_DOMAIN="d1234567890abc.cloudfront.net"
