@@ -305,6 +305,8 @@ class TestCreateOrUpdatePolicy(unittest.TestCase):
             "SELECT 1 FROM apps WHERE bundle_short_version = '%VERSION%';"
         )
         fi._find_existing_policy = lambda *a: existing
+        # Tested in test_package_replacement.py; it adds a request for fleet 0.
+        fi._warn_about_global_policy = lambda *a: None
         fake = _RecordingUrlopen({"policy": {"id": 42}})
         with mock.patch.object(FleetImporter.urllib.request, "urlopen", fake):
             fi._create_or_update_policy_direct(

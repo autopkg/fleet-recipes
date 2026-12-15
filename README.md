@@ -6,6 +6,8 @@ A community-maintained repo of AutoPkg recipes for uploading macOS installer pac
 
 Run `autopkg repo-add fleet-recipes` to add this repo.
 
+Already using these recipes? See the [changelog](CHANGELOG.md) for what's changed and anything you need to do after updating.
+
 > **New to AutoPkg with Fleet?** See Fleet's official guide [Using AutoPkg with Fleet](https://fleetdm.com/guides/autopkg-with-fleet) for an end-to-end walkthrough of the workflow these recipes are built around, or watch the 15-minute conference talk [AutoPkg and Fleet](https://youtu.be/kOwkn6D4d90) (MDOYUL 2026).
 
 ### Recipe Dependencies
@@ -32,21 +34,6 @@ Mode is controlled by the `GITOPS_MODE` input variable (default: `false`). Users
     /Library/AutoPkg/Python3/Python.framework/Versions/Current/bin/python3 -m pip install boto3>=1.18.0
     ```
   - Direct mode uses only native Python libraries (no external dependencies)
-
-## Upgrading
-
-### `FLEET_TEAM_ID` = 0 now targets the Unassigned fleet
-
-In earlier versions, direct mode with `FLEET_TEAM_ID` = 0 created and updated the auto-update policy as a **global** ("All fleets") policy. It now creates it in the **Unassigned** fleet (previously "No team"), the same fleet the package is uploaded to. Fleet only attaches the install automation to a policy in the package's fleet, so the global policy never installed the update.
-
-After upgrading, the next run creates a new policy in Unassigned and stops updating the old global one. The old policy stays at the last version it checked for and keeps reporting hosts as failing. If you used `FLEET_TEAM_ID` = 0 with `automatic_update` enabled:
-
-1. Run your recipes once so FleetImporter creates the new policies in Unassigned.
-2. In Fleet, select **All fleets**, go to **Policies**, and delete the old global FleetImporter policies (named `autopkg-auto-update-<software>` by default, or by your `AUTO_UPDATE_POLICY_NAME` template).
-
-Nothing changes if `FLEET_TEAM_ID` is any other fleet, or in GitOps mode.
-
----
 
 ## Recipe variables
 
@@ -112,6 +99,8 @@ The FleetImporter processor additionally outputs variables, which can be used by
 | `pull_request_url` | No | Yes         | The URL of the created pull request.                                                                                                                                                                                |
 | `git_branch` | No | Yes         | The name of the Git branch created for the above pull request.                                                                                                                                                      |
 | `fleet_importer_summary_result` | Yes | Yes         | An AutoPkg summary object that AutoPkg will put in the run summary. This displays in the CLI output of the AutoPkg run, and is additionally put in the file created when a recipe is run with `--report-plist` set. |
+| `fleet_importer_warning_summary_result` | Yes | No          | An AutoPkg summary object listing software titles with packages to review in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when there's something to do. |
+| `fleet_importer_policy_warning_summary_result` | Yes | No          | An AutoPkg summary object naming an old global auto-update policy to delete in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when one is found (`FLEET_TEAM_ID` = 0 with `automatic_update`). |
 
 ---
 
@@ -388,10 +377,20 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
 5. **Policy scope**:
-   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, see [Upgrading](#upgrading)
+   - Direct mode: Creates the policy in the fleet set by `FLEET_TEAM_ID`, the same fleet the package is uploaded to. `FLEET_TEAM_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_TEAM_ID` = 0, AutoPkg's run summary names the old global policy until you delete it. See the [changelog](CHANGELOG.md)
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
+
+### Replacing packages in direct mode
+
+When a recipe produces a new version, FleetImporter replaces the existing package instead of adding another one. Fleet 4.90 and later allow several packages per software title, so on those versions FleetImporter:
+
+- Replaces the package that has the same `labels_include_any` / `labels_exclude_any` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
+- Adds a separate package if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
+- Replaces the first-added package if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so some titles may have leftovers.
+
+In the last two cases, AutoPkg's run summary lists the packages to review. Leftovers are listed on every run until you delete them in Fleet.
 
 ---
 
