@@ -427,6 +427,25 @@ class TestFleetVersion(unittest.TestCase):
         self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
         self.assertIn("HTTP 204", messages[0])
 
+    def test_read_timeout_falls_back_with_warning(self):
+        # urlopen wraps connect timeouts in URLError, but a timeout while
+        # reading the response body raises TimeoutError directly.
+        class _SlowResponse(_FakeResponse):
+            def read(self):
+                raise TimeoutError("The read operation timed out")
+
+        version, messages = self._fallback(lambda *a, **k: _SlowResponse({}))
+        self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
+        self.assertIn("The read operation timed out", messages[0])
+
+    def test_timeout_without_message_names_the_error(self):
+        def fail(*args, **kwargs):
+            raise TimeoutError()
+
+        version, messages = self._fallback(fail)
+        self.assertEqual(version, FleetImporter.FLEET_MINIMUM_VERSION)
+        self.assertIn("(TimeoutError)", messages[0])
+
     def test_minimum_is_4_74(self):
         fi = _importer()
         self.assertFalse(fi._is_fleet_minimum_supported("4.73.9"))
