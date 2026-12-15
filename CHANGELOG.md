@@ -9,7 +9,7 @@ autopkg verify-trust-info -vv YourRecipe.fleet
 autopkg update-trust-info YourRecipe.fleet
 ```
 
-## Unreleased
+## 2026-12-15
 
 ### `automatic_install` in GitOps mode now installs on Macs that are missing the app
 
