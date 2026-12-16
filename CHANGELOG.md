@@ -9,6 +9,34 @@ autopkg verify-trust-info -vv YourRecipe.fleet
 autopkg update-trust-info YourRecipe.fleet
 ```
 
+## 2026-12-16
+
+### GitOps mode can sign in as a GitHub App
+
+In GitOps mode, FleetImporter can now use a GitHub App instead of a personal access token (PAT). With a PAT, every pull request and commit belongs to the person who owns the token, and runs break when that person leaves or the token expires. With an App, they belong to the App's bot account, such as `my-fleet-app[bot]`. Each run creates a token that expires after an hour.
+
+To use an App, set these five values and map them in the `Input` of each override that should use it:
+
+| Setting | What it is |
+|---|---|
+| `FLEET_GITOPS_GITHUB_APP_ID` | The App ID |
+| `FLEET_GITOPS_GITHUB_APP_INSTALLATION_ID` | The installation ID |
+| `FLEET_GITOPS_GITHUB_APP_PRIVATE_KEY_PATH` | Path to the App's private key (`.pem` file) |
+| `FLEET_GITOPS_GITHUB_APP_BOT_SLUG` | The App's slug. The bot's login is `<slug>[bot]`. |
+| `FLEET_GITOPS_GITHUB_APP_BOT_USER_ID` | The bot account's user ID, which isn't the App ID |
+
+The README's "GitHub authentication" section covers creating the App, its permissions and finding the bot's user ID. GitHub Enterprise Server works too.
+
+When the App ID, installation ID and key path are all set, FleetImporter uses the App even if `FLEET_GITOPS_GITHUB_TOKEN` is also set. If only one or two are set, it logs a warning and uses the PAT. Each run logs which one it used.
+
+Other changes, for PAT users too:
+
+- FleetImporter no longer writes your token to a temporary file on disk during git commands.
+- FleetImporter ignores git's saved logins, such as ones in the macOS keychain, for its own git commands. Before, git could use an old token or someone's personal login instead of the one for the run. This needs git 2.31 or later. The git that comes with current macOS is newer.
+- If neither a PAT nor an App is set up, FleetImporter now stops with a clear error before cloning, instead of failing at the git login.
+
+Nothing changes if you keep using a PAT.
+
 ## 2026-12-15
 
 ### `automatic_install` in GitOps mode now installs on Macs that are missing the app
