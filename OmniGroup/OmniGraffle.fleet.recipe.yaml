@@ -26,7 +26,6 @@ Input:
   FLEET_GITOPS_SCRIPTS_DIR: platforms/macos/scripts
   FLEET_GITOPS_ICONS_DIR: platforms/all/icons
   FLEET_GITOPS_POLICIES_DIR: platforms/macos/policies
-  FLEET_GITOPS_TEAM_YAML_PATH: fleets/workstations.yml
   s3_retention_versions: 0
 
 Process:
@@ -45,10 +44,10 @@ Process:
     gitops_scripts_dir: "%FLEET_GITOPS_SCRIPTS_DIR%"
     gitops_icons_dir: "%FLEET_GITOPS_ICONS_DIR%"
     gitops_policies_dir: "%FLEET_GITOPS_POLICIES_DIR%"
-    gitops_team_yaml_path: "%FLEET_GITOPS_TEAM_YAML_PATH%"
+    # The fleet YAML comes from FLEET_GITOPS_FLEET_YAML_PATH (default: fleets/workstations.yml).
     fleet_api_base: "%FLEET_API_BASE%"
     fleet_api_token: "%FLEET_API_TOKEN%"
-    team_id: "%FLEET_TEAM_ID%"
+    # The fleet ID comes from FLEET_ID (0 is Unassigned).
     aws_s3_bucket: "%AWS_S3_BUCKET%"
     aws_cloudfront_domain: "%AWS_CLOUDFRONT_DOMAIN%"
     aws_access_key_id: "%AWS_ACCESS_KEY_ID%"

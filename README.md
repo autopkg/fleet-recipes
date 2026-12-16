@@ -6,6 +6,8 @@ A community-maintained repo of AutoPkg recipes for uploading macOS installer pac
 
 Run `autopkg repo-add fleet-recipes` to add this repo.
 
+Already using these recipes? See the [changelog](CHANGELOG.md) for what's changed and anything you need to do after updating.
+
 > **New to AutoPkg with Fleet?** See Fleet's official guide [Using AutoPkg with Fleet](https://fleetdm.com/guides/autopkg-with-fleet) for an end-to-end walkthrough of the workflow these recipes are built around, or watch the 15-minute conference talk [AutoPkg and Fleet](https://youtu.be/kOwkn6D4d90) (MDOYUL 2026).
 
 ### Recipe Dependencies
@@ -25,14 +27,13 @@ Mode is controlled by the `GITOPS_MODE` input variable (default: `false`). Users
 
 - **Python 3.9+**: Required by FleetImporter processor
 - **AutoPkg 2.3+**: Required for recipe execution
+- **Fleet 4.74.0+**: Required for direct mode. Fleet 5 is supported.
 - **boto3 1.18.0+**: Required for GitOps mode S3 operations (optional for direct mode)
   - Must be installed manually into AutoPkg's Python environment:
     ```bash
     /Library/AutoPkg/Python3/Python.framework/Versions/Current/bin/python3 -m pip install boto3>=1.18.0
     ```
   - Direct mode uses only native Python libraries (no external dependencies)
-
----
 
 ## Recipe variables
 
@@ -50,7 +51,7 @@ FleetImporter recipes support the following variables. Configuration can be set 
 | **Fleet API (Direct Mode)** | | | | |
 | `FLEET_API_BASE` | Required | Not used | - | Fleet server URL (e.g., `https://fleet.example.com`) |
 | `FLEET_API_TOKEN` | Required | Not used | - | Fleet API authentication token |
-| `FLEET_TEAM_ID` | Required | Not used | - | Fleet team ID for software assignment |
+| `FLEET_ID` | Required | Not used | - | Fleet to upload packages to (0 is Unassigned). Set it in AutoPkg preferences, or in an override's Input to pick a fleet for one recipe. Replaces `FLEET_TEAM_ID`, which still works for now |
 | **AWS S3 (GitOps Mode)** | | | | |
 | `AWS_S3_BUCKET` | Not used | Required | - | S3 bucket name for package storage |
 | `AWS_CLOUDFRONT_DOMAIN` | Not used | Required | - | CloudFront domain for package URLs |
@@ -68,14 +69,16 @@ FleetImporter recipes support the following variables. Configuration can be set 
 | `FLEET_GITOPS_SOFTWARE_DIR` | Not used | Optional | `platforms/macos/software` | Directory for software YAML files in GitOps repo |
 | `FLEET_GITOPS_SCRIPTS_DIR` | Not used | Optional | `platforms/macos/scripts` | Directory for install/uninstall/post-install scripts and pre-install queries in GitOps repo |
 | `FLEET_GITOPS_ICONS_DIR` | Not used | Optional | `platforms/all/icons` | Directory for software icons in GitOps repo |
-| `FLEET_GITOPS_POLICIES_DIR` | Not used | Optional | `platforms/macos/policies` | Directory for auto-update policy YAML files in GitOps repo |
-| `FLEET_GITOPS_TEAM_YAML_PATH` | Not used | Optional | `fleets/workstations.yml` | Path to team YAML file in GitOps repo |
+| `FLEET_GITOPS_POLICIES_DIR` | Not used | Optional | `platforms/macos/policies` | Directory for auto-update and install policy YAML files in GitOps repo |
+| `FLEET_GITOPS_FLEET_YAML_PATH` | Not used | Optional | `fleets/workstations.yml` | Path to the fleet YAML file in the GitOps repo. Replaces `FLEET_GITOPS_TEAM_YAML_PATH`, which still works for now |
 | **Software Configuration** | | | | |
 | `self_service` | Optional | Optional | `true` | Show software in Fleet Desktop |
-| `automatic_install` | Optional | Optional | `false` | Auto-install on matching devices |
+| `automatic_install` | Optional | Optional | `false` | Install on Macs in scope that don't have the software. Direct mode: Fleet adds an "[Install software]" policy when the title is first created. GitOps mode: FleetImporter writes that policy to `FLEET_GITOPS_POLICIES_DIR` |
+| `setup_experience` | Not supported | Optional | `false` | Install on new Macs during setup (Fleet's setup experience). In direct mode, choose setup software in Fleet under Controls > Setup experience |
 | `categories` | Optional | Optional | `[]` | Categories for self-service (Browsers, Communication, Developer tools, Productivity) |
 | `labels_include_any` | Optional | Optional | `[]` | Only install on devices with these labels |
 | `labels_exclude_any` | Optional | Optional | `[]` | Exclude devices with these labels |
+| `labels_include_all` | Optional | Optional | `[]` | Only install on devices with all of these labels (Fleet 4.84+). Set only one of the three label settings |
 | `icon` | Optional | Optional | - | Path to PNG icon (square, 120-1024px, max 100KB). Auto-extracts from app bundle if not provided |
 | `install_script` | Optional | Optional | - | Custom installation script |
 | `uninstall_script` | Optional | Optional | - | Custom uninstall script |
@@ -103,6 +106,10 @@ The FleetImporter processor additionally outputs variables, which can be used by
 | `pull_request_url` | No | Yes         | The URL of the created pull request.                                                                                                                                                                                |
 | `git_branch` | No | Yes         | The name of the Git branch created for the above pull request.                                                                                                                                                      |
 | `fleet_importer_summary_result` | Yes | Yes         | An AutoPkg summary object that AutoPkg will put in the run summary. This displays in the CLI output of the AutoPkg run, and is additionally put in the file created when a recipe is run with `--report-plist` set. |
+| `fleet_importer_warning_summary_result` | Yes | No          | An AutoPkg summary object listing software titles with packages to review in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when there's something to do. |
+| `fleet_importer_category_warning_summary_result` | Yes | No          | An AutoPkg summary object listing categories Fleet didn't save because it has no category by that name in the fleet, for example one that was renamed or deleted. It appears in the run summary and in `--report-plist` files, and is only set when a category is dropped. |
+| `fleet_importer_policy_warning_summary_result` | Yes | No          | An AutoPkg summary object naming an old global auto-update policy to delete in Fleet. It appears in the run summary and in `--report-plist` files, and is only set when one is found (`FLEET_ID` = 0 with `automatic_update`). |
+| `fleet_importer_deprecation_summary_result` | Yes | Yes         | An AutoPkg summary object listing deprecated settings the recipe still uses, such as `FLEET_TEAM_ID`, and what to rename them to. It appears in the run summary and in `--report-plist` files, and is only set when one is in use. |
 
 ---
 
@@ -116,7 +123,7 @@ Upload packages directly to your Fleet server. This is the **default mode** for 
 # Set required configuration
 defaults write com.github.autopkg FLEET_API_BASE "https://fleet.example.com"
 defaults write com.github.autopkg FLEET_API_TOKEN "your-fleet-api-token"
-defaults write com.github.autopkg FLEET_TEAM_ID "1"
+defaults write com.github.autopkg FLEET_ID "1"
 
 # Run any recipe (defaults to direct mode)
 autopkg run VendorName/SoftwareName.fleet.recipe.yaml
@@ -396,7 +403,7 @@ When `automatic_update` is set to `true`, FleetImporter:
    - Link to install package automatically on policy failure
    - Platform targeting (macOS only)
 
-3. **Creates policy YAML** (GitOps mode): Writes a policy definition to `platforms/macos/policies/` (as a list, per Fleet's GitOps schema), references the package by its `hash_sha256` in `install_software`, and wires a `path:` reference to the policy into the same team YAML that defines the package (required for Fleet to honor the `install_software` automation)
+3. **Creates policy YAML** (GitOps mode): Writes a policy definition to `platforms/macos/policies/` (as a list, per Fleet's GitOps schema), references the package by its `hash_sha256` in `install_software`, and wires a `path:` reference to the policy into the same fleet YAML that defines the package (required for Fleet to honor the `install_software` automation)
 
 ### Policy naming
 
@@ -433,11 +440,21 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 
 4. **Error handling**: Policy creation failures are logged as warnings and don't block package uploads. Check AutoPkg output for any policy-related errors.
 
-5. **Team vs global policies**:
-   - Direct mode: Creates team-specific policies when `FLEET_TEAM_ID` > 0, global policies when `FLEET_TEAM_ID` = 0
+5. **Policy scope**:
+   - Direct mode: Creates the policy in the fleet set by `FLEET_ID`, the same fleet the package is uploaded to. `FLEET_ID` = 0 is the Unassigned fleet (previously "No team"); FleetImporter never creates global policies, because Fleet only attaches the install automation to a policy in the same fleet as the package. If you're upgrading from a version that used global policies for `FLEET_ID` = 0, AutoPkg's run summary names the old global policy until you delete it. See the [changelog](CHANGELOG.md)
    - GitOps mode: Policy scope determined by GitOps repository structure
 
 6. **Idempotency**: Existing policies with the same name are updated (not duplicated) when recipes run again
+
+### Replacing packages in direct mode
+
+When a recipe produces a new version, FleetImporter replaces the existing package instead of adding another one. Fleet 4.90 and later allow several packages per software title, so on those versions FleetImporter:
+
+- Replaces the package that has the same `labels_include_any` / `labels_exclude_any` / `labels_include_all` as the recipe. Packages with different labels are left alone, so you can keep separate variants (for example, Intel and Apple silicon). If both variants use `automatic_update`, give each recipe its own `auto_update_policy_name`, or they'll overwrite each other's policy.
+- Adds a separate package if no package has the recipe's labels. If you changed a recipe's labels, delete the old package in Fleet.
+- Replaces the first-added package if several have the same labels. Earlier FleetImporter versions added a package for every new version on Fleet 4.90+, so some titles may have leftovers.
+
+In the last two cases, AutoPkg's run summary lists the packages to review. Leftovers are listed on every run until you delete them in Fleet.
 
 ---
 
@@ -457,7 +474,12 @@ All bundle identifiers and versions are automatically escaped to prevent SQL inj
 **Fleet API authentication errors**
 - Verify `FLEET_API_BASE` URL is correct and accessible
 - Check that `FLEET_API_TOKEN` has software management permissions
-- Ensure `FLEET_TEAM_ID` exists and is accessible with your token
+- Ensure the fleet set by `FLEET_ID` exists and is accessible with your token
+
+**HTTP 422, 404, or 410 errors from Fleet in direct mode**
+- FleetImporter picks Fleet 4 or Fleet 5 API routes from the server version. Check the `Detected Fleet version` line in the output
+- `Warning: Could not determine Fleet server version` means FleetImporter fell back to the Fleet 4 routes, which a Fleet 5 server rejects (usually with HTTP 422). Check that `FLEET_API_BASE` is reachable and that `/api/v1/fleet/version` responds with your token
+- Snapshot builds (`0.0.0-SNAPSHOT`) are treated as Fleet 5. Snapshots built before Fleet 5 aren't supported; upgrade the server or run a release build
 
 **GitOps mode issues**
 - Verify AWS credentials are configured
