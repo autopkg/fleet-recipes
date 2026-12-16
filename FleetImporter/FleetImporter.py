@@ -2038,7 +2038,7 @@ class FleetImporter(Processor):
                 github_host=github_host,
                 bot_slug=bot_slug,
                 bot_user_id=bot_user_id,
-                install_policy_yaml_path,
+                install_policy_yaml_path=install_policy_yaml_path,
             )
             self.env["git_branch"] = branch_name
 
