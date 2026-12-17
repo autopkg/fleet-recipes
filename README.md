@@ -259,6 +259,8 @@ PRs created via this path are authored by the user who owns the PAT.
 3. Software YAML is created in the GitOps repo, along with any companion files it references (scripts/queries in `FLEET_GITOPS_SCRIPTS_DIR`, icon in `FLEET_GITOPS_ICONS_DIR`, auto-update policy in `FLEET_GITOPS_POLICIES_DIR`)
 4. Pull request is opened for review
 
+If the GitOps repository already contains exactly these files for this version (for example, the version was imported on an earlier run), FleetImporter logs that it is already up to date and skips the commit, push, and pull request. The run succeeds and `pull_request_url` is empty.
+
 ---
 
 ## Automatic icon extraction
