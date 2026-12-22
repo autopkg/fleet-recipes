@@ -421,6 +421,28 @@ jobs:
       run: |
         python tests/test_variable_insertion.py
 
+  validate-commit-and-push:
+    name: Commit and Push Unit Test
+    runs-on: ubuntu-latest
+
+    steps:
+    - name: Checkout code
+      uses: actions/checkout@v4
+
+    - name: Set up Python 3.13
+      uses: actions/setup-python@v4
+      with:
+        python-version: '3.13'
+
+    - name: Install dependencies
+      run: |
+        python -m pip install --upgrade pip
+        pip install PyYAML certifi requests
+
+    - name: Run unit tests
+      run: |
+        python tests/test_commit_and_push.py
+
   validate-run-summary:
     name: Run Summary Unit Test
     runs-on: ubuntu-latest
@@ -543,6 +565,7 @@ jobs:
       - validate-style-guide
       - validate-github-app-auth
       - validate-variable-insertion
+      - validate-commit-and-push
       - validate-run-summary
       - validate-fleet5-compat
       - validate-package-replacement
