@@ -493,7 +493,7 @@ class TestBotCommitIdentity(unittest.TestCase):
             (sw / "testapp.yml").write_text("name: TestApp\nversion: 2.0\n")
 
             fi = FleetImporter.FleetImporter()
-            fi._commit_and_push(
+            committed = fi._commit_and_push(
                 str(repo),
                 "autopkg/testapp-2.0",
                 "TestApp",
@@ -506,6 +506,7 @@ class TestBotCommitIdentity(unittest.TestCase):
                 bot_slug=BOT_SLUG,
                 bot_user_id=BOT_USER_ID,
             )
+            self.assertTrue(committed)
             return _git(
                 remote,
                 "log",

@@ -2023,7 +2023,7 @@ class FleetImporter(Processor):
 
             # Create Git branch, commit, and push
             self.output(f"Creating Git branch: {branch_name}")
-            self._commit_and_push(
+            committed = self._commit_and_push(
                 temp_dir,
                 branch_name,
                 software_title,
@@ -2040,6 +2040,12 @@ class FleetImporter(Processor):
                 bot_user_id=bot_user_id,
                 install_policy_yaml_path=install_policy_yaml_path,
             )
+            if not committed:
+                # Repo already reflects the desired state for this version, so
+                # there is no branch to push and no PR to open. Not a failure.
+                self.env["pull_request_url"] = ""
+                return
+
             self.env["git_branch"] = branch_name
 
             # Create pull request
@@ -3533,6 +3539,11 @@ class FleetImporter(Processor):
             install_policy_yaml_path: Optional repo-root-relative path to the
                 install policy YAML (written when automatic_install is on)
 
+        Returns:
+            True if a commit was created and pushed; False if there was nothing
+            to commit (the repo already matches the desired state), in which
+            case no push or PR should follow.
+
         Raises:
             ProcessorError: If Git operations fail
         """
@@ -3619,6 +3630,29 @@ class FleetImporter(Processor):
                 env=git_env,
             )
 
+            # If the generated YAML/files already match what's in the repo (e.g.
+            # this version was imported before, or only a policy was removed
+            # elsewhere), there is nothing to commit. Treat this as a graceful
+            # no-op rather than letting `git commit` exit non-zero — mirrors the
+            # "already exists in Fleet/S3" and "branch already exists"
+            # idempotency patterns so an up-to-date app does not fail the run.
+            # `git diff --cached --quiet` exits 0 when the index is clean and 1
+            # when there are staged changes (including newly added files).
+            staged = subprocess.run(
+                ["git", "diff", "--cached", "--quiet"],
+                cwd=repo_dir,
+                capture_output=True,
+                text=True,
+                env=git_env,
+            )
+            if staged.returncode == 0:
+                self.output(
+                    f"{software_title} {version} is already up to date in the "
+                    "GitOps repo — nothing to commit. Skipping commit, push, "
+                    "and PR."
+                )
+                return False
+
             # Commit
             commit_msg = f"Add {software_title} {version}"
             subprocess.run(
@@ -3639,6 +3673,7 @@ class FleetImporter(Processor):
                 text=True,
                 env=git_env,
             )
+            return True
         except subprocess.CalledProcessError as e:
             raise ProcessorError(f"Git operation failed: {e.stderr or e.stdout}")
         finally:
