@@ -17,10 +17,14 @@ Input:
 
   # Optional: Custom scripts and queries (leave empty if not needed)
   INSTALL_SCRIPT: ""
-  UNINSTALL_SCRIPT: ""
+  UNINSTALL_SCRIPT: uninstall-gpg-suite.sh
   PRE_INSTALL_QUERY: ""
   POST_INSTALL_SCRIPT: ""
-  AUTOMATIC_UPDATE_POLICY_QUERY: ""
+  # Of the apps in the suite, only the updater has the suite's version.
+  AUTOMATIC_UPDATE_POLICY_QUERY: |
+    SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM apps WHERE bundle_identifier = 'org.gpgtools.updater' AND bundle_short_version != '%VERSION%'
+    );
 
   # Optional: Label targeting (leave empty to target all hosts)
   # NOTE: Only one of these can be used at a time
