@@ -16,7 +16,7 @@ Input:
 
   # Optional: Custom scripts and queries (leave empty if not needed)
   INSTALL_SCRIPT: ""
-  UNINSTALL_SCRIPT: ""
+  UNINSTALL_SCRIPT: uninstall-autopkg.sh
   PRE_INSTALL_QUERY: ""
   POST_INSTALL_SCRIPT: ""
   AUTOMATIC_UPDATE_POLICY_QUERY: ""
@@ -39,7 +39,7 @@ Input:
 Process:
 - Arguments:
     # Core package info
-    pkg_path: "%pkg_path%"
+    pkg_path: "%pathname%"
     software_title: "%NAME%"
     version: "%version%"
     display_name: "%NAME%"

@@ -19,7 +19,11 @@ Input:
   UNINSTALL_SCRIPT: ""
   PRE_INSTALL_QUERY: ""
   POST_INSTALL_SCRIPT: ""
-  AUTOMATIC_UPDATE_POLICY_QUERY: ""
+  # Managed Software Center has its own version, so compare the core package's.
+  AUTOMATIC_UPDATE_POLICY_QUERY: |
+    SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM package_receipts WHERE package_id = 'com.googlecode.munki.core' AND version != '%VERSION%'
+    );
 
   # Optional: Label targeting (leave empty to target all hosts)
   # NOTE: Only one of these can be used at a time

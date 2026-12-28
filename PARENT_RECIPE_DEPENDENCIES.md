@@ -33,7 +33,8 @@ autopkg repo-add macprince-recipes
 autopkg repo-add hansen-m-recipes
 autopkg repo-add peetinc-recipes
 autopkg repo-add almenscorner-recipes
-autopkg repo-add valdore86-recipes
+autopkg repo-add jc0b-recipes
+autopkg repo-add n8felton-recipes
 ```
 
 ## Repository Details
@@ -293,13 +294,23 @@ autopkg repo-add valdore86-recipes
 
 ---
 
-### autopkg/valdore86-recipes
-**Repository URL:** https://github.com/autopkg/valdore86-recipes
+### autopkg/jc0b-recipes
+**Repository URL:** https://github.com/autopkg/jc0b-recipes
 
 **Dependency Type:** Parent of parent (download recipes)
 
 **Used as parent by:**
 - `com.github.amsysuk-recipes.pkg.VisualStudioCode` (VisualStudioCode.fleet.recipe.yaml)
+
+---
+
+### autopkg/n8felton-recipes
+**Repository URL:** https://github.com/autopkg/n8felton-recipes
+
+**Dependency Type:** Parent of parent (download recipes)
+
+**Used as parent by:**
+- `com.github.kitzy.pkg.GPGSuite` (GPGSuite.fleet.recipe.yaml)
 
 ---
 
@@ -314,9 +325,9 @@ autopkg repo-add valdore86-recipes
 
 ## Summary
 
-- **Total repositories required:** 20
+- **Total repositories required:** 21
   - **Direct parent repositories:** 16
-  - **Parent dependency repositories:** 4 (hansen-m, peetinc, almenscorner, valdore86)
+  - **Parent dependency repositories:** 5 (hansen-m, peetinc, almenscorner, jc0b, n8felton)
 - **Total parent recipes used:** 47
 - **Most used repository:** autopkg/recipes (16 recipes)
 
@@ -335,7 +346,7 @@ For example:
 - **Claude.fleet.recipe.yaml** → `com.github.kitzy.pkg.Claude` (kitzy-recipes) → `Claude.download` (almenscorner-recipes)
 - **Zoom.fleet.recipe.yaml** → `com.github.homebysix.pkg.Zoom` (homebysix-recipes) → `Zoom.download` (hansen-m-recipes)
 - **Caffeine.fleet.recipe.yaml** → `com.github.homebysix.pkg.Caffeine` (homebysix-recipes) → `Caffeine.download` (peetinc-recipes)
-- **VisualStudioCode.fleet.recipe.yaml** → `com.github.amsysuk-recipes.pkg.VisualStudioCode` (amsysuk-recipes) → `VisualStudioCode.download` (valdore86-recipes)
+- **VisualStudioCode.fleet.recipe.yaml** → `com.github.amsysuk-recipes.pkg.VisualStudioCode` (amsysuk-recipes) → `VisualStudioCode.download` (jc0b-recipes)
 
 ## Maintenance Notes
 
@@ -344,4 +355,4 @@ This document should be updated when:
 - Parent recipes are changed in existing recipes
 - Recipe repositories are reorganized or moved
 
-Last updated: January 28, 2026
+Last updated: December 28, 2026
