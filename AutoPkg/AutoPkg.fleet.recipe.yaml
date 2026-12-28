@@ -19,7 +19,11 @@ Input:
   UNINSTALL_SCRIPT: uninstall-autopkg.sh
   PRE_INSTALL_QUERY: ""
   POST_INSTALL_SCRIPT: ""
-  AUTOMATIC_UPDATE_POLICY_QUERY: ""
+  # AutoPkg has no app of its own, so compare the package receipt's version.
+  AUTOMATIC_UPDATE_POLICY_QUERY: |
+    SELECT 1 WHERE NOT EXISTS (
+      SELECT 1 FROM package_receipts WHERE package_id = 'com.github.autopkg.autopkg' AND version != '%VERSION%'
+    );
 
   # Optional: Label targeting (leave empty to target all hosts)
   # NOTE: Only one of these can be used at a time
