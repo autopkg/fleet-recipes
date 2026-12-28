@@ -17,7 +17,7 @@ Input:
 
   # Optional: Custom scripts and queries (leave empty if not needed)
   INSTALL_SCRIPT: ""
-  UNINSTALL_SCRIPT: ""
+  UNINSTALL_SCRIPT: uninstall-gpg-suite.sh
   PRE_INSTALL_QUERY: ""
   POST_INSTALL_SCRIPT: ""
   # Of the apps in the suite, only the updater has the suite's version.
